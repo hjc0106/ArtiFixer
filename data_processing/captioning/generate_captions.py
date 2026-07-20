@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import base64
 import gc
 import json
 import math
 import os
+import urllib.error
+import urllib.request
 import warnings
 from io import BytesIO
 from pathlib import Path
@@ -23,9 +26,12 @@ from data_processing.scene_utils import (
 from diffusers.pipelines.wan.pipeline_wan import prompt_clean
 from PIL import Image
 from tqdm import tqdm
-from transformers import AutoTokenizer, Qwen3VLMoeForConditionalGeneration, Qwen3VLProcessor, UMT5EncoderModel
+from transformers import AutoTokenizer, UMT5EncoderModel
 
 os.environ["HF_ENABLE_PARALLEL_LOADING"] = "YES"
+
+OPENAI_MAX_CAPTION_IMAGES = 8
+OPENAI_IMAGE_MAX_SIDE = 1024
 
 
 IMAGE_PROMPT = """
@@ -72,8 +78,8 @@ VIDEO_PROMPT = """
 def generate_caption(
     image_paths: np.ndarray,
     fps: int,
-    model: Qwen3VLMoeForConditionalGeneration,
-    processor: Qwen3VLProcessor,
+    model,
+    processor,
 ) -> str:
     if len(image_paths) == 1:
         content = {"type": "image", "image": image_paths[0]}
@@ -111,6 +117,245 @@ def generate_caption(
     )
 
     return output_text[0]
+
+
+def _resize_for_openai(image: np.ndarray, max_side: int = OPENAI_IMAGE_MAX_SIDE) -> Image.Image:
+    pil = Image.fromarray(image).convert("RGB")
+    w, h = pil.size
+    scale = min(1.0, max_side / max(w, h))
+    if scale < 1.0:
+        pil = pil.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    return pil
+
+
+def _image_to_data_url(image: np.ndarray) -> str:
+    buffer = BytesIO()
+    _resize_for_openai(image).save(buffer, format="JPEG", quality=85)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def _subsample_images(images: np.ndarray, max_images: int = OPENAI_MAX_CAPTION_IMAGES) -> np.ndarray:
+    if len(images) <= max_images:
+        return images
+    indices = np.linspace(0, len(images) - 1, max_images, dtype=np.int64)
+    return images[indices]
+
+
+def _openai_api_base() -> str:
+    return (
+        os.environ.get("OPENAI_API_BASE")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+
+
+def _openai_responses_url(api_base: str) -> str:
+    if api_base.endswith("/responses"):
+        return api_base
+    if api_base.endswith("/chat/completions"):
+        return api_base[: -len("/chat/completions")] + "/responses"
+    return f"{api_base}/responses"
+
+
+def _extract_openai_response_text(body: dict) -> str | None:
+    output_text = body.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text.strip()
+
+    chunks: list[str] = []
+    for item in body.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for part in item.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            text = part.get("text")
+            if part.get("type") in {"output_text", "text", "summary_text"} and isinstance(text, str):
+                chunks.append(text)
+        if isinstance(item.get("text"), str):
+            chunks.append(item["text"])
+        for summary in item.get("summary") or []:
+            if isinstance(summary, dict) and isinstance(summary.get("text"), str):
+                chunks.append(summary["text"])
+    caption = "\n".join(chunk.strip() for chunk in chunks if chunk.strip()).strip()
+    return caption or None
+
+
+def _iter_sse_json(response) -> list[dict]:
+    events: list[dict] = []
+    data_lines: list[str] = []
+    for raw in response:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+            continue
+        if line == "":
+            if not data_lines:
+                continue
+            payload = "\n".join(data_lines)
+            data_lines = []
+            if payload == "[DONE]":
+                break
+            try:
+                events.append(json.loads(payload))
+            except json.JSONDecodeError:
+                continue
+    if data_lines:
+        payload = "\n".join(data_lines)
+        if payload != "[DONE]":
+            try:
+                events.append(json.loads(payload))
+            except json.JSONDecodeError:
+                pass
+    return events
+
+
+def _caption_from_sse_events(events: list[dict]) -> tuple[str | None, dict | None]:
+    deltas: list[str] = []
+    completed: dict | None = None
+    for event in events:
+        event_type = event.get("type")
+        if event_type in {"response.output_text.delta", "response.refusal.delta"}:
+            delta = event.get("delta")
+            if isinstance(delta, str):
+                deltas.append(delta)
+            continue
+        if event_type == "response.output_text.done":
+            text = event.get("text")
+            if isinstance(text, str) and text.strip():
+                return text.strip(), completed
+            continue
+        if event_type == "response.completed":
+            completed = event.get("response") if isinstance(event.get("response"), dict) else event
+            continue
+        # Some proxies emit content deltas under a generic delta field.
+        if isinstance(event.get("delta"), str) and "text" in str(event_type or ""):
+            deltas.append(event["delta"])
+    caption = "".join(deltas).strip() or None
+    if not caption and completed is not None:
+        caption = _extract_openai_response_text(completed)
+    return caption, completed
+
+
+def _post_openai_responses_stream(url: str, api_key: str, payload: dict) -> tuple[str | None, dict | None]:
+    stream_payload = dict(payload)
+    stream_payload["stream"] = True
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(stream_payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            events = _iter_sse_json(response)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OpenAI Responses stream failed ({exc.code}): {detail}") from exc
+    return _caption_from_sse_events(events)
+
+
+def _get_openai_response(api_base: str, api_key: str, response_id: str) -> dict:
+    url = f"{api_base.rstrip('/')}/responses/{response_id}"
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {api_key}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OpenAI Responses retrieve failed ({exc.code}): {detail}") from exc
+
+
+def _post_openai_responses(url: str, api_key: str, payload: dict) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OpenAI Responses caption request failed ({exc.code}): {detail}") from exc
+
+
+def generate_caption_openai(images: np.ndarray) -> str:
+    api_key = os.environ.get("OPENAI_API_KEY")
+    assert api_key, "OPENAI_API_KEY is required for --caption_backend openai"
+    api_base = _openai_api_base()
+    model = os.environ.get("OPENAI_MODEL", "gpt-4o")
+    url = _openai_responses_url(api_base)
+    max_output_tokens = int(os.environ.get("OPENAI_MAX_OUTPUT_TOKENS", "2048"))
+    reasoning_effort = os.environ.get("OPENAI_REASONING_EFFORT", "low")
+
+    selected = _subsample_images(images)
+    system_prompt = IMAGE_PROMPT if len(selected) == 1 else VIDEO_PROMPT
+    user_content: list[dict] = [
+        {
+            "type": "input_text",
+            "text": (
+                "Caption the provided image(s). Follow the system instructions exactly. "
+                "Reply with only the English caption text."
+            ),
+        }
+    ]
+    for image in selected:
+        user_content.append(
+            {
+                "type": "input_image",
+                "image_url": _image_to_data_url(image),
+                "detail": "low",
+            }
+        )
+
+    payload = {
+        "model": model,
+        "instructions": system_prompt,
+        "input": [{"role": "user", "content": user_content}],
+        "max_output_tokens": max_output_tokens,
+        "reasoning": {"effort": reasoning_effort},
+        "text": {"verbosity": "low"},
+        "store": True,
+    }
+
+    # Packy often returns completed responses with empty output[] while still counting
+    # output_tokens; streaming usually carries the actual caption deltas.
+    caption, completed = _post_openai_responses_stream(url, api_key, payload)
+    if caption:
+        return caption
+
+    body = completed if isinstance(completed, dict) else _post_openai_responses(url, api_key, payload)
+    caption = _extract_openai_response_text(body)
+    if caption:
+        return caption
+
+    response_id = body.get("id") if isinstance(body, dict) else None
+    if isinstance(response_id, str) and response_id:
+        retrieved = _get_openai_response(_openai_api_base(), api_key, response_id)
+        caption = _extract_openai_response_text(retrieved)
+        if caption:
+            return caption
+        body = retrieved
+
+    usage = body.get("usage") if isinstance(body, dict) else None
+    raise RuntimeError(
+        "OpenAI Responses returned no caption text even after streaming/retrieve. "
+        f"usage={usage} body={body}"
+    )
 
 
 def generate_text_embedding(
@@ -153,6 +398,7 @@ def generate_caption_hdf5(
     frame_stride: int = 1,
     dataset_fps: int = 60,
     dataset_downsample_factor: int = 4,
+    caption_backend: str = "qwen",
     captioning_model_id: str = "Qwen/Qwen3-VL-30B-A3B-Instruct",
     captioning_attn_implementation: str | None = None,
     text_encoder_model_id: str = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
@@ -166,6 +412,7 @@ def generate_caption_hdf5(
     input_path = Path(input_path)
     output_path = Path(output_path)
     assert frame_stride >= 1, "frame_stride must be >= 1"
+    assert caption_backend in {"qwen", "openai"}, f"Unsupported caption_backend: {caption_backend}"
     if num_frames is not None and num_frames <= 0:
         num_frames = None
 
@@ -233,14 +480,18 @@ def generate_caption_hdf5(
 
     images = np.stack(images)
 
-    caption_model = Qwen3VLMoeForConditionalGeneration.from_pretrained(
-        captioning_model_id,
-        dtype="auto",
-        device_map="auto",
-        attn_implementation=captioning_attn_implementation,
-    )
+    caption_model = None
+    processor = None
+    if caption_backend == "qwen":
+        from transformers import Qwen3VLMoeForConditionalGeneration, Qwen3VLProcessor
 
-    processor = Qwen3VLProcessor.from_pretrained(captioning_model_id)
+        caption_model = Qwen3VLMoeForConditionalGeneration.from_pretrained(
+            captioning_model_id,
+            dtype="auto",
+            device_map="auto",
+            attn_implementation=captioning_attn_implementation,
+        )
+        processor = Qwen3VLProcessor.from_pretrained(captioning_model_id)
 
     caption_records: list[tuple[str, str, np.ndarray]] = []
 
@@ -248,12 +499,15 @@ def generate_caption_hdf5(
         indices = np.asarray(list(indices_to_use), dtype=np.int64)
         if len(indices) == 0:
             return
-        caption = generate_caption(
-            images[indices],
-            dataset_fps // frame_stride,
-            caption_model,
-            processor,
-        )
+        if caption_backend == "openai":
+            caption = generate_caption_openai(images[indices])
+        else:
+            caption = generate_caption(
+                images[indices],
+                dataset_fps // frame_stride,
+                caption_model,
+                processor,
+            )
         caption_records.append((dataset_name, caption, image_indices[indices]))
 
     if num_frames is None:
@@ -281,9 +535,10 @@ def generate_caption_hdf5(
                 continue
             add_caption_record(image_names[i], indices_to_use)
 
-    del caption_model, processor
-    torch.cuda.empty_cache()
-    gc.collect()
+    if caption_model is not None:
+        del caption_model, processor
+        torch.cuda.empty_cache()
+        gc.collect()
 
     if not caption_records:
         return
@@ -312,6 +567,12 @@ if __name__ == "__main__":
     parser.add_argument("--frame_stride", type=int, default=1)
     parser.add_argument("--dataset_fps", type=int, default=60)
     parser.add_argument("--dataset_downsample_factor", type=int, default=4)
+    parser.add_argument(
+        "--caption_backend",
+        choices=("qwen", "openai"),
+        default="qwen",
+        help="qwen loads a local VLM; openai uses the Responses API with OPENAI_API_KEY/OPENAI_API_BASE/OPENAI_MODEL.",
+    )
     parser.add_argument("--captioning_model_id", type=str, default="Qwen/Qwen3-VL-30B-A3B-Instruct")
     parser.add_argument("--captioning_attn_implementation", type=str, default=None)
     parser.add_argument("--text_encoder_model_id", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers", type=str)
@@ -337,6 +598,7 @@ if __name__ == "__main__":
         frame_stride=args.frame_stride,
         dataset_fps=args.dataset_fps,
         dataset_downsample_factor=args.dataset_downsample_factor,
+        caption_backend=args.caption_backend,
         captioning_model_id=args.captioning_model_id,
         captioning_attn_implementation=args.captioning_attn_implementation,
         text_encoder_model_id=args.text_encoder_model_id,

@@ -228,3 +228,15 @@ slurm-logs/
 *.out
 *.err
 *.png
+
+# Local secrets / runtime artifacts (do not commit)
+openai.env
+packy.env
+*.env
+core
+checkpoints/
+data/
+outputs/
+_smoke_finalize/
+tmp_*.ply
+worldact/

@@ -65,7 +65,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--base_checkpoint",
         type=Path,
         default=None,
-        help="Optional initial 3DGRUT checkpoint to resume from. Defaults to training ArtiFixer3D from scratch.",
+        help="Optional initial 3DGRUT checkpoint to resume from. Defaults to training ArtiFixer3D from scratch. "
+        "Mutually exclusive with --initial_ply.",
+    )
+    parser.add_argument(
+        "--initial_ply",
+        type=Path,
+        default=None,
+        help="Initialize 3DGRUT from a Stage-1 object_local.ply via import_ply. "
+        "Path must stay under --scene_root or --output_root. Mutually exclusive with --base_checkpoint.",
+    )
+    parser.add_argument(
+        "--export_ply_path",
+        type=Path,
+        default=None,
+        help="Export the distilled 3DGRUT model to this PLY path via export_ply. "
+        "Path must stay under --scene_root or --output_root.",
     )
     parser.add_argument(
         "--artifixer3d_steps",

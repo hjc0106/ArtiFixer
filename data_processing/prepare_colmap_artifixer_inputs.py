@@ -186,7 +186,9 @@ def source_image_path(image_dir: Path, image: Image) -> Path:
 def scaled_camera_params(camera: Camera, sx: float, sy: float) -> np.ndarray:
     params = camera.params.astype(np.float64).copy()
     if camera.model in {"SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL"}:
-        assert np.isclose(sx, sy), f"Camera {camera.id} requires uniform scaling for {camera.model}"
+        assert np.isclose(sx, sy, rtol=1e-3, atol=1e-6), (
+            f"Camera {camera.id} requires uniform scaling for {camera.model}"
+        )
         params[0] *= sx
         params[1] *= sx
         params[2] *= sy
@@ -238,7 +240,9 @@ def scale_colmap_scene_to_images(image_dir: Path, scene: ColmapScene) -> ColmapS
 
         sx = width / float(camera.width)
         sy = height / float(camera.height)
-        assert np.isclose(sx, sy), (
+        # Integer downsampling (e.g. mip-NeRF 360 images_4) can round width/height by 1px,
+        # so sx/sy may differ slightly while aspect ratio is effectively unchanged.
+        assert np.isclose(sx, sy, rtol=1e-3, atol=1e-6), (
             f"COLMAP camera/image size mismatch for {image_name!r}: "
             f"camera {camera.id} is {int(camera.width)}x{int(camera.height)}, "
             f"but {image_path} is {width}x{height}"
@@ -686,6 +690,7 @@ def generate_caption(args: argparse.Namespace, paths: PreparedPaths) -> None:
         input_path=paths.eval_scene_dir,
         output_path=caption_path,
         dataset_downsample_factor=1,
+        caption_backend=args.caption_backend,
         captioning_model_id=DEFAULT_CAPTIONING_MODEL_ID,
         text_encoder_model_id=args.text_encoder_model_id,
     )
@@ -752,6 +757,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Overwrite existing prepared files, reconstruction renders, metric scale, and caption outputs.",
+    )
+    parser.add_argument(
+        "--caption_backend",
+        choices=("qwen", "openai"),
+        default="qwen",
+        help="Caption VLM backend. openai uses the Responses API with OPENAI_API_KEY/OPENAI_API_BASE/OPENAI_MODEL.",
     )
     parser.add_argument(
         "--text_encoder_model_id",

@@ -477,7 +477,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
             return
 
     rgb_rendered = item["rgb_rendered"].unsqueeze(0).to(device)
-    rgb_gt = item["rgb_gt"].unsqueeze(0).to(device) if has_gt else None
+    # Keep GT on CPU: denoise does not use it, and full-clip high-res GT can exhaust VRAM.
+    rgb_gt = item["rgb_gt"].unsqueeze(0) if has_gt else None
     rgb_neighbors = item["rgb_neighbors"].unsqueeze(0)
     if args.max_neighbors_per_encode is None:
         rgb_neighbors = rgb_neighbors.to(device)
@@ -552,7 +553,7 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         return
 
     out = out[:, :original_num_frames].cpu()
-    rgb_gt_out = rgb_gt[:, :original_num_frames].cpu() if rgb_gt is not None else None
+    rgb_gt_out = rgb_gt[:, :original_num_frames].float() if rgb_gt is not None else None
     rgb_rendered_out = rgb_rendered[:, :original_num_frames].cpu()
 
     valid_mask_list, output_indices_list, frame_indices = _eval_frame_metadata(item)

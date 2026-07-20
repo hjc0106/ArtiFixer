@@ -162,7 +162,12 @@ def load_prepared_scene(scene_root: Path, split_path: Path | None, scene_id: str
     split_root = split_path.parent
 
     transforms_path = resolve_metadata_path(split_root, metadata, "transforms_path")
-    colmap_dir = resolve_metadata_path(split_root, metadata, "image_root")
+    # Prefer explicit colmap_dir (WorldAct object adapter). Legacy prepared COLMAP
+    # scenes store the COLMAP root in image_root (images/ + sparse/0).
+    if "colmap_dir" in metadata:
+        colmap_dir = resolve_metadata_path(split_root, metadata, "colmap_dir")
+    else:
+        colmap_dir = resolve_metadata_path(split_root, metadata, "image_root")
     selected_indices_path = resolve_metadata_path(split_root, metadata, "selected_indices_path")
     target_indices_path = (
         resolve_metadata_path(split_root, metadata, "target_indices_path")
@@ -188,6 +193,13 @@ def load_prepared_scene(scene_root: Path, split_path: Path | None, scene_id: str
     for path in required_paths:
         if not path.exists():
             raise FileNotFoundError(f"Prepared scene {scene_id!r} references missing path: {path}")
+    sparse_dir = colmap_dir / "sparse" / "0"
+    for name in ("cameras.bin", "images.bin", "points3D.bin"):
+        if not (sparse_dir / name).is_file():
+            raise FileNotFoundError(
+                f"Prepared scene {scene_id!r} colmap_dir is missing {sparse_dir / name}. "
+                f"Expected COLMAP root at {colmap_dir} (from metadata colmap_dir/image_root)."
+            )
 
     return PreparedScene(
         scene_id=scene_id,
@@ -518,25 +530,109 @@ def materialize_distillation_input(
     write_json(paths.distillation_selected_indices_path, scene.selected_indices)
 
 
+def resolve_service_owned_path(path: Path, *, allowed_roots: list[Path], label: str) -> Path:
+    """Require path to resolve under one of the service-owned workspace roots (no traversal)."""
+    resolved = path.expanduser().resolve()
+    for root in allowed_roots:
+        root_resolved = root.expanduser().resolve()
+        try:
+            resolved.relative_to(root_resolved)
+            return resolved
+        except ValueError:
+            continue
+    roots = ", ".join(str(root.resolve()) for root in allowed_roots)
+    raise ValueError(f"{label} must be under a service-owned root ({roots}); got {resolved}")
+
+
+def sanitize_gaussian_ply_for_3dgrut(src: Path, dst: Path) -> Path:
+    """Normalize quaternions and clamp log-scale / opacity logits for stable 3DGRUT import."""
+    from plyfile import PlyData, PlyElement
+
+    ply = PlyData.read(str(src))
+    vertex = ply["vertex"].data.copy()
+    rot = np.stack([vertex[f"rot_{i}"] for i in range(4)], axis=1).astype(np.float64)
+    norms = np.linalg.norm(rot, axis=1, keepdims=True)
+    norms = np.clip(norms, 1e-8, None)
+    rot = rot / norms
+    for i in range(4):
+        vertex[f"rot_{i}"] = rot[:, i].astype(vertex[f"rot_{i}"].dtype)
+    for name in ("scale_0", "scale_1", "scale_2"):
+        if name in vertex.dtype.names:
+            vertex[name] = np.clip(np.asarray(vertex[name], dtype=np.float64), -8.0, 2.0).astype(vertex[name].dtype)
+    if "opacity" in vertex.dtype.names:
+        vertex["opacity"] = np.clip(np.asarray(vertex["opacity"], dtype=np.float64), -6.0, 6.0).astype(
+            vertex["opacity"].dtype
+        )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    PlyData([PlyElement.describe(vertex, "vertex")], text=False).write(str(dst))
+    return dst
+
+
+def build_ply_init_export_overrides(
+    *,
+    initial_ply: Path | None,
+    export_ply_path: Path | None,
+) -> list[str]:
+    """Hydra overrides for controlled 3DGRUT import_ply / export_ply."""
+    overrides: list[str] = []
+    if initial_ply is not None:
+        overrides.extend(
+            [
+                "import_ply.enabled=True",
+                f"import_ply.path={initial_ply}",
+                "resume=",
+            ]
+        )
+    if export_ply_path is not None:
+        overrides.extend(
+            [
+                "export_ply.enabled=True",
+                f"export_ply.path={export_ply_path}",
+            ]
+        )
+    return overrides
+
+
+def validate_exported_ply(path: Path) -> None:
+    """Fail if export_ply did not produce a readable non-empty PLY."""
+    if not path.is_file():
+        raise FileNotFoundError(f"export_ply did not write {path}")
+    if path.stat().st_size <= 0:
+        raise ValueError(f"export_ply wrote an empty file: {path}")
+    # Ensure the file is at least structurally openable as a PLY header.
+    header = path.read_bytes()[:64]
+    if not header.startswith(b"ply"):
+        raise ValueError(f"export_ply output is not a PLY file: {path}")
+
+
 def train_artifixer3d(
     scene: PreparedScene,
     paths: Artifixer3DPaths,
     *,
     artifixer_frames_dir: Path,
     base_checkpoint: Path | None,
+    initial_ply: Path | None = None,
+    export_ply_path: Path | None = None,
     config_name: str,
     steps: int,
     use_wandb: bool,
     replace: bool,
 ) -> tuple[Path, bool]:
     """Run or reuse the 3DGRUT distillation checkpoint for the prepared scene."""
+    if base_checkpoint is not None and initial_ply is not None:
+        raise ValueError("--base_checkpoint and --initial_ply are mutually exclusive")
+
     checkpoint = artifixer3d_checkpoint(scene, paths, steps)
     artifixer_frames_dir = artifixer_frames_dir.resolve()
-    if checkpoint.is_file() and not replace:
+    if checkpoint.is_file() and not replace and export_ply_path is None:
         print(f"Skipping ArtiFixer3D distillation; found {checkpoint}", flush=True)
         return checkpoint, True
 
     materialize_distillation_input(scene, paths, artifixer_frames_dir)
+
+    if initial_ply is not None:
+        sanitized = paths.run_root / "sanitized_import" / "object_local.ply"
+        initial_ply = sanitize_gaussian_ply_for_3dgrut(initial_ply, sanitized)
 
     overrides = [
         f"path={paths.distillation_input_dir}",
@@ -545,7 +641,8 @@ def train_artifixer3d(
         f"image_path_override={paths.override_image_dir.name}",
         "test_last=False",
         "export_ingp.enabled=False",
-        f"experiment_name={scene.scene_id}",
+        # Quote so Hydra keeps numeric scene ids as strings (experiment_name=0 is falsy).
+        f"experiment_name='{scene.scene_id}'",
         f"n_iterations={steps}",
         f"use_wandb={'True' if use_wandb else 'False'}",
         f"checkpoint.iterations=[{steps}]",
@@ -554,10 +651,15 @@ def train_artifixer3d(
         base_checkpoint = base_checkpoint.resolve()
         assert base_checkpoint.is_file(), f"Missing initial 3DGRUT checkpoint: {base_checkpoint}"
         overrides.append(f"resume={base_checkpoint}")
+    overrides.extend(
+        build_ply_init_export_overrides(initial_ply=initial_ply, export_ply_path=export_ply_path)
+    )
 
     threedgrut_training.train_3dgrut(config_name, overrides, threedgrut_training.DEFAULT_THREEDGRUT_CONFIG_DIR)
     if not checkpoint.is_file():
         raise FileNotFoundError(f"3DGRUT did not write expected ArtiFixer3D checkpoint: {checkpoint}")
+    if export_ply_path is not None:
+        validate_exported_ply(export_ply_path)
     return checkpoint, False
 
 
@@ -692,6 +794,26 @@ def run_artifixer3d(args: argparse.Namespace) -> None:
         scene, args.output_root, args.artifixer3d_plus_inference_split_path, args.artifixer3d_steps
     )
 
+    if getattr(args, "base_checkpoint", None) is not None and getattr(args, "initial_ply", None) is not None:
+        raise ValueError("--base_checkpoint and --initial_ply are mutually exclusive")
+
+    # artifixer3d_paths stores run_root=<output_root>/runs; allow scene + output roots.
+    output_root = paths.run_root.parent
+    allowed_roots = [scene.scene_root, output_root]
+    initial_ply = None
+    export_ply_path = None
+    if getattr(args, "initial_ply", None) is not None:
+        initial_ply = resolve_service_owned_path(
+            Path(args.initial_ply), allowed_roots=allowed_roots, label="--initial_ply"
+        )
+        if not initial_ply.is_file():
+            raise FileNotFoundError(f"--initial_ply does not exist: {initial_ply}")
+    if getattr(args, "export_ply_path", None) is not None:
+        export_ply_path = resolve_service_owned_path(
+            Path(args.export_ply_path), allowed_roots=allowed_roots, label="--export_ply_path"
+        )
+        export_ply_path.parent.mkdir(parents=True, exist_ok=True)
+
     checkpoint = artifixer3d_checkpoint(scene, paths, args.artifixer3d_steps)
     render_trajectory_path = (args.render_trajectory_path or scene.transforms_path).resolve()
     if "prepare_artifixer3d_plus" in phases and render_trajectory_path != scene.transforms_path.resolve():
@@ -710,6 +832,8 @@ def run_artifixer3d(args: argparse.Namespace) -> None:
             paths,
             artifixer_frames_dir=args.artifixer_frames_dir,
             base_checkpoint=args.base_checkpoint,
+            initial_ply=initial_ply,
+            export_ply_path=export_ply_path,
             config_name=args.config_name,
             steps=args.artifixer3d_steps,
             use_wandb=args.use_wandb,
