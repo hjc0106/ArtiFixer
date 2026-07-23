@@ -13,7 +13,6 @@ Usage:
 """
 
 import argparse
-import gc
 import math
 import os
 import shutil
@@ -52,6 +51,7 @@ from model_training.data.utils import NeighborSelectionMode
 from model_training.utils.gpu_cleanup import (
     cleanup_distributed_cuda,
     install_termination_cleanup_handlers,
+    release_cuda_memory,
     restore_signal_handlers,
 )
 from model_training.utils.train_utils import (
@@ -741,10 +741,14 @@ def process_items_with_context_parallel(
 
     if args.context_parallel_size <= 1:
         for item_idx in tqdm(range(rank, len(dataset), world_size), disable=(rank != 0), desc=f"GPU {rank}"):
-            torch.cuda.empty_cache()
-            gc.collect()
-            item = dataset[item_idx]
-            process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale)
+            # Match exp.py: free cached blocks before/after each item so a failed
+            # scene cannot leave allocator fragments that OOM the next one.
+            release_cuda_memory()
+            try:
+                item = dataset[item_idx]
+                process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale)
+            finally:
+                release_cuda_memory()
         return
 
     probe_item = dataset[0]
@@ -780,22 +784,30 @@ def process_items_with_context_parallel(
             if item_idx >= len(dataset):
                 continue
 
-            torch.cuda.empty_cache()
-            gc.collect()
-            item = dataset[item_idx]
-            process_item(
-                pipe,
-                item,
-                args,
-                output_dir,
-                rank,
-                device,
-                vae_temporal_scale,
-                save_outputs=(group_rank == 0),
-            )
+            release_cuda_memory()
+            try:
+                item = dataset[item_idx]
+                process_item(
+                    pipe,
+                    item,
+                    args,
+                    output_dir,
+                    rank,
+                    device,
+                    vae_temporal_scale,
+                    save_outputs=(group_rank == 0),
+                )
+            except Exception:
+                # Drop transient activations before re-raising so peer ranks /
+                # the next retry see a cleaner allocator state (exp.py pattern).
+                release_cuda_memory()
+                raise
+            finally:
+                release_cuda_memory()
     finally:
         if my_mesh is not None:
             pipe.transformer.disable_context_parallel()
+        release_cuda_memory()
 
 
 @torch.inference_mode()
@@ -852,11 +864,13 @@ def main(args: argparse.Namespace, dataset_factory=create_dataset, output_dir_fa
     finally:
         # Drop the large object graph before emptying the allocator cache.
         # Merely calling empty_cache() cannot release live tensor references.
+        # Same finally shape as exp.py: destroy NCCL, then release CUDA memory.
         dataset = None
         pipe = None
         try:
             cleanup_distributed_cuda()
         finally:
+            release_cuda_memory()
             restore_signal_handlers(previous_signal_handlers)
 
 

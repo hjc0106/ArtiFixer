@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# 4-GPU ArtiFixer inference on the upper-hemisphere white_pickup trajectory.
+# 4-GPU ArtiFixer inference on the upper-hemisphere / front_views trajectory.
 set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=run_art_common.sh
+source "${SCRIPT_DIR}/run_art_common.sh"
 
 export ARTIFIXER_CHECKPOINT_HOST=${ARTIFIXER_CHECKPOINT_HOST:-/datacc05/hongjiacheng/artifixer-checkpoints/artifixer-14b.pt}
 export WAN_MODEL_HOST=${WAN_MODEL_HOST:-/datacc05/hongjiacheng/Wan2.1-T2V-14B-Diffusers}
@@ -8,8 +12,13 @@ export WAN_MODEL_HOST=${WAN_MODEL_HOST:-/datacc05/hongjiacheng/Wan2.1-T2V-14B-Di
 SCENE_ID=${SCENE_ID:-white_pickup_1_front_views}
 SPLIT_PATH=${SPLIT_PATH:-worldact/outputs/parking_lot_best/artifixer_prepared_stage2/${SCENE_ID}/split.json}
 SAVE_DIR=${SAVE_DIR:-worldact/outputs/parking_lot_best/artifixer_2d_stage2_front_views}
+CONTAINER_NAME=${CONTAINER_NAME:-artifixer-run-front-views-$$}
+
+art_log_gpu "before-run"
+art_register_container_trap "${CONTAINER_NAME}"
 
 docker run --rm \
+    --name "${CONTAINER_NAME}" \
     --runtime=nvidia \
     -e NVIDIA_VISIBLE_DEVICES=0,1,2,3 \
     --ipc=host \
@@ -20,6 +29,7 @@ docker run --rm \
     -e USER="$(id -un)" \
     -e LOGNAME="$(id -un)" \
     -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor \
+    -e TORCH_EXTENSIONS_DIR=/cache/torch_extensions \
     -e OMP_NUM_THREADS=8 \
     -e MKL_NUM_THREADS=8 \
     -e NCCL_P2P_DISABLE=1 \
@@ -37,6 +47,7 @@ docker run --rm \
     -w /workspace/artifixer \
     artifixer:cuda13-gsplat \
     -lc "
+      $(art_inner_cleanup_preamble)
       python -m torch.distributed.run \\
         --nproc_per_node=4 \\
         --master_port=29611 \\
