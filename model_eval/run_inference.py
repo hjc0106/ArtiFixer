@@ -49,6 +49,11 @@ from model_eval.reconstructed_colmap_evalsets import (
     is_reconstructed_colmap_evalset,
 )
 from model_training.data.utils import NeighborSelectionMode
+from model_training.utils.gpu_cleanup import (
+    cleanup_distributed_cuda,
+    install_termination_cleanup_handlers,
+    restore_signal_handlers,
+)
 from model_training.utils.train_utils import (
     barrier_if_distributed,
     get_eval_common_opts,
@@ -330,18 +335,32 @@ def get_output_dir(args) -> Path:
 
 
 def get_eval_pipe(args: argparse.Namespace, device: torch.device):
+    # Release checkpoints fully replace Transformer weights. Build its module
+    # on meta tensors and materialize it from the checkpoint below instead of
+    # randomly initializing 14B parameters on every distributed rank.
+    init_empty_transformer = args.checkpoint_pt is not None
+
     if args.inference_pipeline == "bidirectional":
-        return (
-            get_pipe(
-                args,
-                load_pretrained_transformer_weights=False,
-                frames_per_block=None,
-                device=device,
-            )
-            .to(torch.bfloat16)
-            .to(device)
+        pipe = get_pipe(
+            args,
+            load_pretrained_transformer_weights=False,
+            frames_per_block=None,
+            device=device,
+            init_empty_transformer=init_empty_transformer,
         )
-    return get_kv_cache_pipe(args, device).to(torch.bfloat16).to(device)
+    else:
+        pipe = get_kv_cache_pipe(
+            args,
+            device,
+            init_empty_transformer=init_empty_transformer,
+        )
+
+    # Calling pipeline.to() before a checkpoint has materialized a meta
+    # Transformer is invalid. The VAE is already loaded in bfloat16 on the
+    # requested GPU by get_pipe()/get_kv_cache_pipe().
+    if init_empty_transformer:
+        return pipe
+    return pipe.to(torch.bfloat16).to(device)
 
 
 def create_context_parallel_meshes(
@@ -781,10 +800,14 @@ def process_items_with_context_parallel(
 
 @torch.inference_mode()
 def main(args: argparse.Namespace, dataset_factory=create_dataset, output_dir_factory=get_output_dir):
-    rank, world_size, local_rank = init_distributed(args.distributed_timeout_minutes)
-    device = torch.device(f"cuda:{local_rank}")
+    previous_signal_handlers = install_termination_cleanup_handlers()
+    pipe = None
+    dataset = None
 
     try:
+        rank, world_size, local_rank = init_distributed(args.distributed_timeout_minutes)
+        device = torch.device(f"cuda:{local_rank}")
+
         if rank == 0:
             print(f"Running on {world_size} GPUs, evalset: {args.evalset}")
 
@@ -795,6 +818,10 @@ def main(args: argparse.Namespace, dataset_factory=create_dataset, output_dir_fa
             print("Initialized pipeline")
 
         load_transformer_checkpoint(pipe.transformer, args)
+        # The checkpoint has now materialized meta Transformer tensors, so a
+        # full pipeline move is safe and also moves non-Transformer buffers
+        # such as default_negative_prompt to the inference device.
+        pipe.to(device=device, dtype=torch.bfloat16)
         pipe.transformer.eval()
 
         if rank == 0:
@@ -823,8 +850,14 @@ def main(args: argparse.Namespace, dataset_factory=create_dataset, output_dir_fa
         if rank == 0:
             print("Done!")
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        # Drop the large object graph before emptying the allocator cache.
+        # Merely calling empty_cache() cannot release live tensor references.
+        dataset = None
+        pipe = None
+        try:
+            cleanup_distributed_cuda()
+        finally:
+            restore_signal_handlers(previous_signal_handlers)
 
 
 def add_inference_args(parser: argparse.ArgumentParser) -> None:

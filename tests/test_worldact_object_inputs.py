@@ -162,6 +162,18 @@ def make_object_package(root: Path, *, num_anchors: int = 3, num_targets: int = 
     return pkg
 
 
+def write_test_caption_h5(path: Path, *, caption: str = "a complete test object", nonzero: bool = True) -> Path:
+    import h5py
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = np.full((3, 4096), np.uint16(0x3F80)) if nonzero else np.zeros((1, 4096), dtype=np.uint16)
+    with h5py.File(path, "w") as hf:
+        dataset = hf.create_dataset("0", data=data)
+        dataset.attrs["caption"] = caption
+        dataset.attrs["text_encoder_model_id"] = "test-wan-text-encoder"
+    return path
+
+
 def BytesIOPNG() -> bytes:
     from io import BytesIO
 
@@ -210,7 +222,13 @@ def test_adapter_colmap_dir_is_used_by_artifixer3d_materialize(tmp_path: Path):
     )
 
     pkg = make_object_package(tmp_path, num_anchors=3, num_targets=2)
-    prepared = prepare_worldact_object_inputs(pkg, tmp_path / "out")
+    caption_h5 = write_test_caption_h5(tmp_path / "caption.h5")
+    prepared = prepare_worldact_object_inputs(
+        pkg,
+        tmp_path / "out",
+        render_target_views=False,
+        caption_h5=caption_h5,
+    )
     split = json.loads(prepared.split_path.read_text(encoding="utf-8"))
     entry = split["test"][prepared.scene_id]
     assert entry["image_root"] == "."
@@ -237,7 +255,13 @@ def test_adapter_colmap_dir_is_used_by_artifixer3d_materialize(tmp_path: Path):
 
 def test_prepare_split_loads_in_reconstructed_colmap_dataset(tmp_path: Path):
     pkg = make_object_package(tmp_path, num_anchors=3, num_targets=2)
-    prepared = prepare_worldact_object_inputs(pkg, tmp_path / "out")
+    caption_h5 = write_test_caption_h5(tmp_path / "caption.h5")
+    prepared = prepare_worldact_object_inputs(
+        pkg,
+        tmp_path / "out",
+        render_target_views=False,
+        caption_h5=caption_h5,
+    )
 
     assert prepared.num_anchors == 3
     assert prepared.num_targets == 2
@@ -299,3 +323,95 @@ def test_prepare_split_loads_in_reconstructed_colmap_dataset(tmp_path: Path):
         item = dataset[0]
         assert "rgb_rendered" in item
         assert item["rgb_rendered"].ndim == 4
+
+
+def test_adapter_writes_real_target_renders_instead_of_placeholders(tmp_path: Path, monkeypatch):
+    from data_processing import worldact_object_inputs as adapter
+
+    pkg = make_object_package(tmp_path, num_anchors=3, num_targets=2)
+
+    def fake_render_targets(ply_path, frame_specs, render_dir, opacity_dir, *, device):
+        assert ply_path.name == "object_local.ply"
+        assert device == "cuda"
+        stats = []
+        for spec in frame_specs:
+            Image.new("RGB", (64, 64), color=(220, 120, 20)).save(render_dir / spec["name"])
+            Image.new("L", (64, 64), color=128).save(opacity_dir / spec["name"])
+            stats.append({"name": spec["name"], "visible_ratio": 0.25, "alpha_max": 0.5})
+        return stats
+
+    monkeypatch.setattr(adapter, "_render_target_views", fake_render_targets)
+    caption_h5 = write_test_caption_h5(tmp_path / "caption.h5")
+    prepared = prepare_worldact_object_inputs(pkg, tmp_path / "rendered", caption_h5=caption_h5)
+
+    image_pixel = Image.open(prepared.scene_root / "images/00000.png").getpixel((0, 0))
+    render_root = (
+        prepared.scene_root
+        / "recon_results"
+        / prepared.scene_id
+        / "reconstruction"
+        / prepared.scene_id
+        / "ours_0"
+    )
+    render_pixel = Image.open(render_root / "renders/00000.png").getpixel((0, 0))
+    opacity_pixel = Image.open(render_root / "opacity/00000.png").getpixel((0, 0))
+    assert image_pixel == (32, 32, 32)
+    assert render_pixel == (220, 120, 20)
+    assert opacity_pixel == 128
+
+    summary = json.loads((prepared.scene_root / "prepare_summary.json").read_text(encoding="utf-8"))
+    assert summary["render_target_views"] is True
+    assert len(summary["target_render_stats"]) == 2
+
+
+def test_adapter_encodes_manifest_prompt_instead_of_writing_zero_placeholder(tmp_path: Path, monkeypatch):
+    from data_processing import worldact_object_inputs as adapter
+
+    pkg = make_object_package(tmp_path, num_anchors=3, num_targets=2)
+    captured = {}
+
+    def fake_writer(path, caption, *, text_encoder_model_id, text_encoder_max_sequence_length):
+        captured.update(
+            caption=caption,
+            text_encoder_model_id=text_encoder_model_id,
+            text_encoder_max_sequence_length=text_encoder_max_sequence_length,
+        )
+        write_test_caption_h5(path, caption=caption)
+        return {
+            "caption": caption,
+            "dataset_name": "0",
+            "num_tokens": 3,
+            "embedding_dim": 4096,
+            "source": "encoded",
+            "text_encoder_model_id": text_encoder_model_id,
+        }
+
+    monkeypatch.setattr(adapter, "_write_caption_embedding_h5", fake_writer)
+    prepared = prepare_worldact_object_inputs(
+        pkg,
+        tmp_path / "encoded",
+        render_target_views=False,
+        caption_text="a single isolated white pickup truck",
+    )
+
+    assert captured["caption"] == "a single isolated white pickup truck"
+    assert captured["text_encoder_model_id"].endswith("Wan2.1-T2V-14B-Diffusers")
+    info = adapter._validate_caption_h5(
+        prepared.scene_root / "captions" / prepared.scene_id / "caption.h5"
+    )
+    assert info["num_tokens"] == 3
+    summary = json.loads((prepared.scene_root / "prepare_summary.json").read_text(encoding="utf-8"))
+    assert summary["caption"]["source"] == "encoded"
+
+
+def test_adapter_rejects_all_zero_precomputed_caption(tmp_path: Path):
+    pkg = make_object_package(tmp_path, num_anchors=3, num_targets=2)
+    zero_caption = write_test_caption_h5(tmp_path / "zero_caption.h5", nonzero=False)
+
+    with pytest.raises(ValueError, match="all zero"):
+        prepare_worldact_object_inputs(
+            pkg,
+            tmp_path / "invalid_caption",
+            render_target_views=False,
+            caption_h5=zero_caption,
+        )

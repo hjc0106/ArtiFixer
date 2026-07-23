@@ -3,6 +3,7 @@
 
 import argparse
 from argparse import Namespace
+from itertools import chain
 from pathlib import Path
 
 
@@ -41,11 +42,18 @@ def _torch_load_state_dict(checkpoint_pt: Path):
         return torch.load(checkpoint_pt, map_location="cpu", weights_only=True)
 
 
+def _has_meta_tensors(model) -> bool:
+    return any(tensor.is_meta for tensor in chain(model.parameters(), model.buffers()))
+
+
 def load_model_weights_from_pt(model, checkpoint_pt: Path | str) -> None:
     state_dict = _torch_load_state_dict(Path(checkpoint_pt))
     if not isinstance(state_dict, dict):
         raise TypeError(f"Expected a state dict in {checkpoint_pt}, got {type(state_dict).__name__}")
-    model.load_state_dict(state_dict)
+    # A meta-initialized module has no backing storage to copy into. Assigning
+    # the mmap-backed checkpoint tensors avoids first constructing random 14B
+    # weights only to overwrite them during inference setup.
+    model.load_state_dict(state_dict, assign=_has_meta_tensors(model))
 
 
 def load_transformer_checkpoint(

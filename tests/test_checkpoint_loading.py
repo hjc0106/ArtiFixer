@@ -7,10 +7,14 @@ from argparse import Namespace
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import torch
 
 from model_eval.checkpoint_loading import (
     add_checkpoint_args,
     checkpoint_output_name,
+    load_model_weights_from_pt,
     load_transformer_checkpoint,
     validate_checkpoint_args,
 )
@@ -68,6 +72,22 @@ class CheckpointLoadingTests(unittest.TestCase):
                 ("pt", model, Path("/exports/model.pt")),
             ],
         )
+
+    def test_pt_checkpoint_materializes_meta_module_without_random_storage(self):
+        reference = torch.nn.Linear(3, 2)
+        with TemporaryDirectory() as tmpdir:
+            checkpoint_path = Path(tmpdir) / "model.pt"
+            torch.save(reference.state_dict(), checkpoint_path)
+
+            with torch.device("meta"):
+                model = torch.nn.Linear(3, 2)
+            self.assertTrue(all(parameter.is_meta for parameter in model.parameters()))
+
+            load_model_weights_from_pt(model, checkpoint_path)
+
+        self.assertTrue(all(not parameter.is_meta for parameter in model.parameters()))
+        self.assertTrue(torch.equal(model.weight, reference.weight))
+        self.assertTrue(torch.equal(model.bias, reference.bias))
 
 
 if __name__ == "__main__":

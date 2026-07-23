@@ -4,6 +4,7 @@
 import argparse
 import os
 import random
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,7 +12,13 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from accelerate import Accelerator, DataLoaderConfiguration, FullyShardedDataParallelPlugin, ParallelismConfig
+from accelerate import (
+    Accelerator,
+    DataLoaderConfiguration,
+    FullyShardedDataParallelPlugin,
+    ParallelismConfig,
+    init_empty_weights,
+)
 from accelerate.utils import GradientAccumulationPlugin, ProjectConfiguration, set_seed
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanTransformer3DModel
 from torch.distributed.fsdp import MixedPrecisionPolicy
@@ -323,11 +330,21 @@ def get_pipe(
     load_pretrained_transformer_weights: bool,
     frames_per_block: int | None,
     device: torch.device | str,
+    init_empty_transformer: bool = False,
 ) -> ArtifixerPipeline:
+    if init_empty_transformer and load_pretrained_transformer_weights:
+        raise ValueError("A meta-initialized Transformer cannot load pretrained DCP weights in get_pipe")
+
     scheduler = UniPCMultistepScheduler.from_pretrained(
         args.model_id, subfolder="scheduler", torch_dtype=torch.bfloat16
     )
-    transformer = WanTransformer3DModel.from_config(args.model_id, subfolder="transformer", torch_dtype=torch.bfloat16)
+    init_context = init_empty_weights() if init_empty_transformer else nullcontext()
+    with init_context:
+        transformer = WanTransformer3DModel.from_config(
+            args.model_id,
+            subfolder="transformer",
+            torch_dtype=torch.bfloat16,
+        )
 
     if load_pretrained_transformer_weights:
         dcp_path = _ensure_dcp_cache(args.model_id, args.dcp_cache_dir)
@@ -351,14 +368,22 @@ def get_pipe(
     )
 
 
-def get_kv_cache_pipe(args: argparse.Namespace, device: torch.device | str) -> ArtifixerKvCachePipeline:
+def get_kv_cache_pipe(
+    args: argparse.Namespace,
+    device: torch.device | str,
+    init_empty_transformer: bool = False,
+) -> ArtifixerKvCachePipeline:
     vae = AutoencoderKLWan.from_pretrained(args.model_id, subfolder="vae", torch_dtype=torch.bfloat16).to(device)
+
+    init_context = init_empty_weights() if init_empty_transformer else nullcontext()
+    with init_context:
+        transformer = WanTransformer3DModel.from_config(
+            args.model_id, subfolder="transformer", torch_dtype=torch.bfloat16
+        )
 
     return ArtifixerKvCachePipeline(
         vae=vae,
-        transformer=WanTransformer3DModel.from_config(
-            args.model_id, subfolder="transformer", torch_dtype=torch.bfloat16
-        ),
+        transformer=transformer,
         tokenizer=None,
         text_encoder=None,
         frames_per_block=args.frames_per_block,

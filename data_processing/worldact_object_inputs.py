@@ -28,6 +28,7 @@ import json
 import math
 import shutil
 import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ from data_processing.camera_trajectories import (
 )
 
 DEFAULT_CAMERA_CONDITIONING_SCALE = 0.01
+DEFAULT_TEXT_ENCODER_MODEL_ID = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 
 
 @dataclass(frozen=True)
@@ -92,8 +94,16 @@ def prepare_worldact_object_inputs(
     initialization_mode: str = "stage1_object",
     metric_scale: float = 1.0,
     placeholder_renders: bool = True,
+    render_target_views: bool = True,
+    target_render_device: str = "cuda",
+    caption_text: str | None = None,
+    caption_h5: Path | str | None = None,
+    text_encoder_model_id: str = DEFAULT_TEXT_ENCODER_MODEL_ID,
+    text_encoder_max_sequence_length: int = 512,
 ) -> PreparedObjectScene:
     """Build a loadable reconstructed_colmap scene from an object_package directory."""
+    if caption_h5 is not None and caption_text is not None:
+        raise ValueError("caption_h5 and caption_text are mutually exclusive")
     if initialization_mode != "stage1_object":
         raise ValueError(
             f"initialization_mode={initialization_mode!r} is not supported; "
@@ -164,6 +174,16 @@ def prepare_worldact_object_inputs(
             }
         )
 
+    target_render_stats: list[dict[str, Any]] = []
+    if render_target_views:
+        target_render_stats = _render_target_views(
+            package_dir / "object_local.ply",
+            frame_specs[:n_tgt],
+            render_dir,
+            opacity_dir,
+            device=target_render_device,
+        )
+
     transforms_frames: list[dict[str, Any]] = []
     colmap_cameras: list[Camera] = []
     colmap_images: list[tuple[int, np.ndarray, np.ndarray, int, str]] = []
@@ -201,9 +221,13 @@ def prepare_worldact_object_inputs(
                 resample=PILImage.Resampling.BILINEAR,
             )
             rgb.save(image_path)
-            if placeholder_renders:
-                shutil.copy2(image_path, render_path)
-            PILImage.new("L", (w, h), color=255).save(opacity_path)
+            if render_target_views:
+                if not render_path.is_file() or not opacity_path.is_file():
+                    raise RuntimeError(f"target renderer did not produce {spec['name']}")
+            else:
+                if placeholder_renders:
+                    shutil.copy2(image_path, render_path)
+                PILImage.new("L", (w, h), color=255).save(opacity_path)
 
         shutil.copy2(image_path, colmap_dir / "images" / spec["name"])
         spec["intrinsics"] = intr  # keep sanitized, pad-free intrinsics on the spec
@@ -239,9 +263,17 @@ def prepare_worldact_object_inputs(
     write_colmap_images(sparse_dir / "images.bin", colmap_images)
     _write_points3d_from_ply(package_dir / "object_local.ply", sparse_dir / "points3D.bin")
 
-    prompt = str(manifest.get("prompt") or f"a complete {manifest.get('object_name', 'object')}")
+    prompt = str(caption_text or manifest.get("prompt") or f"a complete {manifest.get('object_name', 'object')}")
     caption_path = captions_dir / "caption.h5"
-    _write_minimal_caption_h5(caption_path, prompt)
+    if caption_h5 is None:
+        caption_info = _write_caption_embedding_h5(
+            caption_path,
+            prompt,
+            text_encoder_model_id=text_encoder_model_id,
+            text_encoder_max_sequence_length=text_encoder_max_sequence_length,
+        )
+    else:
+        caption_info = _copy_valid_caption_h5(Path(caption_h5).resolve(), caption_path)
 
     camera_scale = float(metric_scale) * DEFAULT_CAMERA_CONDITIONING_SCALE
     split_entry = {
@@ -272,6 +304,10 @@ def prepare_worldact_object_inputs(
             "selected_indices": selected_indices,
             "target_indices": target_indices,
             "placeholder_renders": placeholder_renders,
+            "render_target_views": render_target_views,
+            "target_render_device": target_render_device if render_target_views else None,
+            "target_render_stats": target_render_stats,
+            "caption": caption_info,
             "max_pose_roundtrip_error": max(pose_roundtrip_error(s["c2w_opencv"]) for s in frame_specs),
         },
     )
@@ -287,6 +323,82 @@ def prepare_worldact_object_inputs(
         num_anchors=len(anchors),
         num_targets=len(targets),
     )
+
+
+def _render_target_views(
+    ply_path: Path,
+    frame_specs: list[dict[str, Any]],
+    render_dir: Path,
+    opacity_dir: Path,
+    *,
+    device: str,
+) -> list[dict[str, Any]]:
+    """Render the normalized input PLY at target cameras over black with soft alpha."""
+    worldact_root = Path(__file__).resolve().parents[1] / "worldact"
+    if str(worldact_root) not in sys.path:
+        sys.path.insert(0, str(worldact_root))
+
+    import torch
+
+    from worldact.data.gaussians import GaussianScene
+    from worldact.data.poses import CameraPose
+
+    render_device = torch.device(device)
+    if render_device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "target rendering requires CUDA/gsplat, but torch.cuda.is_available() is false; "
+            "use --no_target_rendering only for tests"
+        )
+
+    scene = GaussianScene.from_ply(ply_path)
+    scene.params = scene.params.to(render_device)
+    stats: list[dict[str, Any]] = []
+    with torch.inference_mode():
+        for spec in frame_specs:
+            intr = dict(spec["intrinsics"])
+            intr.pop("_pad_ltrb", None)
+            w, h = int(intr["w"]), int(intr["h"])
+            c2w = torch.as_tensor(spec["c2w_opencv"], dtype=torch.float32, device=render_device)
+            intrinsic = torch.tensor(
+                [
+                    [float(intr["fl_x"]), 0.0, float(intr["cx"])],
+                    [0.0, float(intr["fl_y"]), float(intr["cy"])],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=torch.float32,
+                device=render_device,
+            )
+            camera = CameraPose(
+                extrinsic=torch.linalg.inv(c2w),
+                intrinsic=intrinsic,
+                width=w,
+                height=h,
+            )
+            view = scene.render(camera)
+            alpha = view.alpha.float().clamp(0.0, 1.0)
+            if not bool(torch.isfinite(alpha).all()) or not bool(torch.isfinite(view.rgb).all()):
+                raise RuntimeError(f"non-finite target render for {spec['name']}")
+            visible_ratio = float((alpha > 0.01).float().mean().item())
+            if visible_ratio <= 1e-5:
+                raise RuntimeError(
+                    f"target render {spec['name']} has empty alpha; check PLY/camera coordinates"
+                )
+
+            # The shared WorldAct rasterizer uses a white background. Subtract
+            # its (1-alpha) contribution to recover premultiplied RGB on black.
+            rgb_black = (view.rgb.float() - (1.0 - alpha).unsqueeze(-1)).clamp(0.0, 1.0)
+            rgb_u8 = (rgb_black * 255.0).round().to(torch.uint8).cpu().numpy()
+            alpha_u8 = (alpha * 255.0).round().to(torch.uint8).cpu().numpy()
+            PILImage.fromarray(rgb_u8, mode="RGB").save(render_dir / spec["name"])
+            PILImage.fromarray(alpha_u8, mode="L").save(opacity_dir / spec["name"])
+            stats.append(
+                {
+                    "name": spec["name"],
+                    "visible_ratio": visible_ratio,
+                    "alpha_max": float(alpha.max().item()),
+                }
+            )
+    return stats
 
 
 def _require_package_files(package_dir: Path) -> None:
@@ -432,13 +544,67 @@ def _copy_resize_mask(src: Path, dst: Path, size_wh: tuple[int, int]) -> None:
         mask.save(dst)
 
 
-def _write_minimal_caption_h5(path: Path, caption: str) -> None:
+def _write_caption_embedding_h5(
+    path: Path,
+    caption: str,
+    *,
+    text_encoder_model_id: str,
+    text_encoder_max_sequence_length: int,
+) -> dict[str, Any]:
+    from data_processing.captioning.generate_captions import write_caption_embedding_hdf5
+
+    info = write_caption_embedding_hdf5(
+        path,
+        caption,
+        text_encoder_model_id=text_encoder_model_id,
+        text_encoder_max_sequence_length=text_encoder_max_sequence_length,
+    )
+    return {
+        **info,
+        "source": "encoded",
+        "text_encoder_model_id": text_encoder_model_id,
+    }
+
+
+def _validate_caption_h5(path: Path) -> dict[str, Any]:
     import h5py
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(path, "w") as f:
-        ds = f.create_dataset("0", data=np.zeros((1, 4096), dtype=np.uint16))
-        ds.attrs["caption"] = caption
+    if not path.is_file():
+        raise FileNotFoundError(f"caption HDF5 does not exist: {path}")
+    with h5py.File(path, "r") as hf:
+        dataset_names = list(hf.keys())
+        if not dataset_names:
+            raise ValueError(f"caption HDF5 has no datasets: {path}")
+        dataset_name = dataset_names[0]
+        dataset = hf[dataset_name]
+        embedding = np.asarray(dataset[:])
+        caption = str(dataset.attrs.get("caption", ""))
+        text_encoder_model_id = str(dataset.attrs.get("text_encoder_model_id", ""))
+
+    if embedding.dtype != np.uint16 or embedding.ndim != 2 or embedding.shape[1] != 4096:
+        raise ValueError(
+            f"invalid caption embedding at {path}: shape={embedding.shape}, dtype={embedding.dtype}; "
+            "expected uint16 (tokens, 4096)"
+        )
+    if embedding.shape[0] < 1 or not np.any(embedding):
+        raise ValueError(
+            f"caption embedding at {path} is all zero; a caption attribute alone does not condition ArtiFixer"
+        )
+    return {
+        "caption": caption,
+        "dataset_name": dataset_name,
+        "num_tokens": int(embedding.shape[0]),
+        "embedding_dim": int(embedding.shape[1]),
+        "text_encoder_model_id": text_encoder_model_id,
+    }
+
+
+def _copy_valid_caption_h5(source: Path, destination: Path) -> dict[str, Any]:
+    info = _validate_caption_h5(source)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+    _validate_caption_h5(destination)
+    return {**info, "source": "precomputed", "source_path": str(source)}
 
 
 def _write_points3d_from_ply(ply_path: Path, out_path: Path, *, max_points: int = 2048) -> None:
@@ -504,8 +670,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no_placeholder_renders",
         action="store_true",
-        help="Do not write placeholder render/opacity PNGs (only images + COLMAP + split).",
+        help="Do not write placeholder render/opacity PNGs when target rendering is disabled.",
     )
+    parser.add_argument(
+        "--no_target_rendering",
+        action="store_true",
+        help="Skip real PLY target rendering; intended only for adapter/unit tests.",
+    )
+    parser.add_argument(
+        "--target_render_device",
+        default="cuda",
+        help="Torch device used to render target RGB/alpha from object_local.ply.",
+    )
+    caption_group = parser.add_mutually_exclusive_group()
+    caption_group.add_argument(
+        "--caption_text",
+        default=None,
+        help="Exact English object prompt; defaults to manifest.json prompt.",
+    )
+    caption_group.add_argument(
+        "--caption_h5",
+        type=Path,
+        default=None,
+        help="Precomputed non-zero Wan caption HDF5 to validate and copy.",
+    )
+    parser.add_argument(
+        "--text_encoder_model_id",
+        default=DEFAULT_TEXT_ENCODER_MODEL_ID,
+        help="Wan text encoder path/ID used when --caption_h5 is not supplied.",
+    )
+    parser.add_argument("--text_encoder_max_sequence_length", type=int, default=512)
     return parser
 
 
@@ -518,6 +712,12 @@ def main(argv: list[str] | None = None) -> int:
         initialization_mode=args.initialization_mode,
         metric_scale=args.metric_scale,
         placeholder_renders=not args.no_placeholder_renders,
+        render_target_views=not args.no_target_rendering,
+        target_render_device=args.target_render_device,
+        caption_text=args.caption_text,
+        caption_h5=args.caption_h5,
+        text_encoder_model_id=args.text_encoder_model_id,
+        text_encoder_max_sequence_length=args.text_encoder_max_sequence_length,
     )
     print(
         json.dumps(

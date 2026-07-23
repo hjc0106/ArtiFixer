@@ -388,6 +388,72 @@ def get_text_encoder_and_tokenizer(model_id: str) -> tuple[UMT5EncoderModel, Aut
     return text_encoder, tokenizer
 
 
+def write_caption_embedding_hdf5(
+    output_path: Path,
+    caption: str,
+    *,
+    text_encoder_model_id: str = "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+    text_encoder_max_sequence_length: int = 512,
+    dataset_name: str = "0",
+) -> dict[str, int | str]:
+    """Encode one authored caption into the HDF5 format consumed by ArtiFixer.
+
+    The evaluator consumes the stored UMT5 hidden states; an HDF5 caption
+    attribute alone is metadata and does not condition the model.
+    """
+    if text_encoder_max_sequence_length < 1:
+        raise ValueError("text_encoder_max_sequence_length must be positive")
+    if not dataset_name:
+        raise ValueError("dataset_name must not be empty")
+
+    cleaned_caption = prompt_clean(str(caption)).strip()
+    if not cleaned_caption:
+        raise ValueError("caption must contain non-whitespace text")
+
+    text_encoder, tokenizer = get_text_encoder_and_tokenizer(text_encoder_model_id)
+    try:
+        text_embedding = generate_text_embedding(
+            cleaned_caption,
+            text_encoder,
+            tokenizer,
+            text_encoder_max_sequence_length,
+        )
+    finally:
+        del text_encoder, tokenizer
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if text_embedding.ndim != 2 or text_embedding.shape[1] != 4096:
+        raise RuntimeError(
+            "Unexpected Wan text embedding shape "
+            f"{tuple(text_embedding.shape)}; expected (tokens, 4096). "
+            "Use the Wan 2.1 text encoder that matches ArtiFixer inference."
+        )
+    if text_embedding.shape[0] < 1 or not np.any(text_embedding):
+        raise RuntimeError("Text encoder produced an invalid all-zero caption embedding")
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_name(f".{output_path.name}.tmp")
+    try:
+        with h5py.File(tmp_path, "w") as hf:
+            dataset = hf.create_dataset(dataset_name, data=text_embedding)
+            dataset.attrs["caption"] = cleaned_caption
+            dataset.attrs["text_encoder_model_id"] = text_encoder_model_id
+            dataset.attrs["text_encoder_max_sequence_length"] = text_encoder_max_sequence_length
+        tmp_path.replace(output_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+    return {
+        "caption": cleaned_caption,
+        "dataset_name": dataset_name,
+        "num_tokens": int(text_embedding.shape[0]),
+        "embedding_dim": int(text_embedding.shape[1]),
+    }
+
+
 @torch.inference_mode()
 def generate_caption_hdf5(
     input_path: Path,

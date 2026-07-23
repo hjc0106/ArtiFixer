@@ -319,6 +319,7 @@ def _run_official(job_id: str, storage: JobStorage, package_dir: Path, artifacts
             workspace / "prepared",
             scene_id=str(manifest.object_id),
             initialization_mode="stage1_object",
+            render_target_views=(backend == "real"),
         )
     except Exception as exc:
         raise PipelineError("OBJECT_ADAPTER_FAILED", str(exc), retryable=False) from exc
