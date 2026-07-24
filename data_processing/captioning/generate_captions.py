@@ -33,9 +33,39 @@ os.environ["HF_ENABLE_PARALLEL_LOADING"] = "YES"
 OPENAI_MAX_CAPTION_IMAGES = 8
 OPENAI_IMAGE_MAX_SIDE = 1024
 
+# Default studio template for ArtiFixer object repair (fill subject from anchors).
+DEFAULT_VEHICLE_STUDIO_TEMPLATE = (
+    "A clean studio multi-view rendering of a single <OBJECT> with four wheels "
+    "and a complete body. Isolated single vehicle on a pure black background, "
+    "no floor, no ground plane, no contact shadow, no reflection, no environment, "
+    "no other objects. The complete vehicle is centered and floating in void black "
+    "space, with consistent paint, windows, tires, body shape, and details across "
+    "all surrounding views. No other vehicles, people, road, parking lot, buildings, "
+    "text, scenery, ground, shadow, or reflection."
+)
+
+TEMPLATE_REWRITE_INSTRUCTIONS = """
+You adapt ArtiFixer studio captions for a single object.
+
+You are given:
+1) A caption TEMPLATE (keep its structure and hard constraints).
+2) One or more ANCHOR images of the target object (may be noisy 3D renders).
+
+Task:
+- Rewrite the template into one final English caption.
+- Replace placeholders such as <OBJECT> using what you see (type, color, body style).
+- MUST keep these hard constraints verbatim in spirit (rephrase lightly only if needed):
+  pure black background / void black space; floating / isolated; no floor; no ground plane;
+  no contact shadow; no reflection; no environment; no other objects.
+- Do NOT describe parking lots, roads, buildings, people, camera motion, floors, shadows, or reflections.
+- Do NOT invent logos or unreadable text.
+- Prefer ~80-130 words. Output ONLY the final English caption text.
+""".strip()
+
 
 IMAGE_PROMPT = """
     You are an image captioning specialist whose goal is to generate high-quality English prompts by referring to the details of the user's input images. Your task is to carefully analyze the content, context, and visual elements within the image, and produce a complete, expressive, and natural-sounding caption that accurately conveys the scene. The caption should preserve the original intent and meaning of the image while enhancing its clarity and descriptive richness. Strictly adhere to the formatting of the examples provided.
+
 
     Task Requirements:
     1. You need to describe the main subject of the image in detail, including their appearance, actions, expressions, and the surrounding environment.
@@ -293,7 +323,11 @@ def _post_openai_responses(url: str, api_key: str, payload: dict) -> dict:
         raise RuntimeError(f"OpenAI Responses caption request failed ({exc.code}): {detail}") from exc
 
 
-def generate_caption_openai(images: np.ndarray) -> str:
+def generate_caption_openai(
+    images: np.ndarray,
+    *,
+    prompt_template: str | None = None,
+) -> str:
     api_key = os.environ.get("OPENAI_API_KEY")
     assert api_key, "OPENAI_API_KEY is required for --caption_backend openai"
     api_base = _openai_api_base()
@@ -303,14 +337,25 @@ def generate_caption_openai(images: np.ndarray) -> str:
     reasoning_effort = os.environ.get("OPENAI_REASONING_EFFORT", "low")
 
     selected = _subsample_images(images)
-    system_prompt = IMAGE_PROMPT if len(selected) == 1 else VIDEO_PROMPT
+    template = (prompt_template or "").strip()
+    if template:
+        system_prompt = TEMPLATE_REWRITE_INSTRUCTIONS
+        user_text = (
+            "Adapt the TEMPLATE using the ANCHOR image(s). "
+            "Reply with only the final English caption text.\n\n"
+            f"TEMPLATE:\n{template}"
+        )
+    else:
+        system_prompt = IMAGE_PROMPT if len(selected) == 1 else VIDEO_PROMPT
+        user_text = (
+            "Caption the provided image(s). Follow the system instructions exactly. "
+            "Reply with only the English caption text."
+        )
+
     user_content: list[dict] = [
         {
             "type": "input_text",
-            "text": (
-                "Caption the provided image(s). Follow the system instructions exactly. "
-                "Reply with only the English caption text."
-            ),
+            "text": user_text,
         }
     ]
     for image in selected:
@@ -376,8 +421,12 @@ def generate_text_embedding(
 
     prompt_embeds = text_encoder(text_input_ids.to(text_encoder.device), mask.to(text_encoder.device)).last_hidden_state
 
-    # Numpy doesn't have bfloat16 data type, so convert to uint16 for storage
-    return prompt_embeds.squeeze(0)[:seq_lens].view(torch.uint16).cpu().numpy()
+    # device_map="auto" across multiple GPUs can yield non-bf16 / non-contiguous
+    # hidden states; reinterpreting those bits as uint16 corrupts the embedding
+    # (values explode to ±100 instead of ~±1) and makes ArtiFixer pred noise.
+    # Numpy has no bfloat16, so store bf16 bit patterns as uint16.
+    embeds = prompt_embeds.squeeze(0)[:seq_lens].detach().to(dtype=torch.bfloat16).contiguous()
+    return embeds.view(torch.uint16).cpu().numpy()
 
 
 def get_text_encoder_and_tokenizer(model_id: str) -> tuple[UMT5EncoderModel, AutoTokenizer]:
@@ -469,6 +518,8 @@ def generate_caption_hdf5(
     captioning_attn_implementation: str | None = None,
     text_encoder_model_id: str = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
     text_encoder_max_sequence_length: int = 512,
+    prompt_template: str | None = None,
+    save_prompt_path: Path | None = None,
     check_if_exists: bool = False,
     throw_error_if_exists: bool = False,
     reverse_frames: bool = False,
@@ -479,6 +530,8 @@ def generate_caption_hdf5(
     output_path = Path(output_path)
     assert frame_stride >= 1, "frame_stride must be >= 1"
     assert caption_backend in {"qwen", "openai"}, f"Unsupported caption_backend: {caption_backend}"
+    if prompt_template is not None and caption_backend != "openai":
+        raise ValueError("--prompt_template / prompt_template requires --caption_backend openai")
     if num_frames is not None and num_frames <= 0:
         num_frames = None
 
@@ -508,13 +561,27 @@ def generate_caption_hdf5(
                 image = image.convert("RGB")
                 images.append(np.array(image.resize((image.width // 4, image.height // 4), Image.LANCZOS)))
     elif input_path.is_dir():
-        json_data = load_scene_transforms_from_dir(input_path)
-        for frame in json_data["frames"]:
-            rel_image_path = downsampled_image_path(frame["file_path"], dataset_downsample_factor)
-            image_name = Path(frame["file_path"]).name
-            image_names.append(image_name)
-            with Image.open(input_path / rel_image_path) as image:
-                images.append(np.array(image.convert("RGB")))
+        # Plain image folder (e.g. object_package/anchors) — no transforms.json required.
+        image_files = sorted(
+            p
+            for p in input_path.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+            and "_mask" not in p.stem.lower()
+        )
+        if image_files and not (input_path / "transforms.json").exists():
+            for image_path in image_files:
+                image_names.append(image_path.name)
+                with Image.open(image_path) as image:
+                    images.append(np.array(image.convert("RGB")))
+        else:
+            json_data = load_scene_transforms_from_dir(input_path)
+            for frame in json_data["frames"]:
+                rel_image_path = downsampled_image_path(frame["file_path"], dataset_downsample_factor)
+                image_name = Path(frame["file_path"]).name
+                image_names.append(image_name)
+                with Image.open(input_path / rel_image_path) as image:
+                    images.append(np.array(image.convert("RGB")))
     elif input_path.suffix == ".zip":
         with ZipFile(input_path, "r") as zf:
             json_data, scene_root = load_scene_transforms_from_zip(zf, input_path.stem)
@@ -566,7 +633,7 @@ def generate_caption_hdf5(
         if len(indices) == 0:
             return
         if caption_backend == "openai":
-            caption = generate_caption_openai(images[indices])
+            caption = generate_caption_openai(images[indices], prompt_template=prompt_template)
         else:
             caption = generate_caption(
                 images[indices],
@@ -609,6 +676,13 @@ def generate_caption_hdf5(
     if not caption_records:
         return
 
+    if save_prompt_path is not None:
+        save_prompt_path = Path(save_prompt_path)
+        save_prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        # Persist the first (usually only) rewritten caption for inspection / reuse.
+        save_prompt_path.write_text(caption_records[0][1].strip() + "\n", encoding="utf-8")
+        print(f"Wrote caption text to {save_prompt_path}")
+
     text_encoder, tokenizer = get_text_encoder_and_tokenizer(text_encoder_model_id)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -639,6 +713,30 @@ if __name__ == "__main__":
         default="qwen",
         help="qwen loads a local VLM; openai uses the Responses API with OPENAI_API_KEY/OPENAI_API_BASE/OPENAI_MODEL.",
     )
+    parser.add_argument(
+        "--prompt_template",
+        type=str,
+        default=None,
+        help="Caption template text for OpenAI rewrite (use with --caption_backend openai). "
+        "If omitted with --prompt_template_file/--use_default_vehicle_template, those apply.",
+    )
+    parser.add_argument(
+        "--prompt_template_file",
+        type=Path,
+        default=None,
+        help="Path to a text file containing the caption template (OpenAI only).",
+    )
+    parser.add_argument(
+        "--use_default_vehicle_template",
+        action="store_true",
+        help="Use DEFAULT_VEHICLE_STUDIO_TEMPLATE with <OBJECT> placeholder (OpenAI only).",
+    )
+    parser.add_argument(
+        "--save_prompt_path",
+        type=Path,
+        default=None,
+        help="Optional path to save the rewritten English caption text before Wan encoding.",
+    )
     parser.add_argument("--captioning_model_id", type=str, default="Qwen/Qwen3-VL-30B-A3B-Instruct")
     parser.add_argument("--captioning_attn_implementation", type=str, default=None)
     parser.add_argument("--text_encoder_model_id", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers", type=str)
@@ -653,12 +751,18 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.frame_stride < 1:
         parser.error("--frame_stride must be >= 1")
-    if args.num_frames is not None and args.num_frames <= 0:
-        args.num_frames = None
+
+    prompt_template = args.prompt_template
+    if args.prompt_template_file is not None:
+        prompt_template = Path(args.prompt_template_file).read_text(encoding="utf-8")
+    elif args.use_default_vehicle_template and not prompt_template:
+        prompt_template = DEFAULT_VEHICLE_STUDIO_TEMPLATE
+    if prompt_template is not None and args.caption_backend != "openai":
+        parser.error("--prompt_template* requires --caption_backend openai")
 
     generate_caption_hdf5(
-        args.input_path,
-        args.output_path,
+        input_path=args.input_path,
+        output_path=args.output_path,
         num_frames=args.num_frames,
         trajectory_path=args.trajectory_path,
         frame_stride=args.frame_stride,
@@ -669,6 +773,8 @@ if __name__ == "__main__":
         captioning_attn_implementation=args.captioning_attn_implementation,
         text_encoder_model_id=args.text_encoder_model_id,
         text_encoder_max_sequence_length=args.text_encoder_max_sequence_length,
+        prompt_template=prompt_template,
+        save_prompt_path=args.save_prompt_path,
         check_if_exists=args.check_if_exists,
         throw_error_if_exists=args.throw_error_if_exists,
         reverse_frames=args.reverse_frames,

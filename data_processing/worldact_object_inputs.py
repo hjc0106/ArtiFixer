@@ -126,6 +126,18 @@ def prepare_worldact_object_inputs(
 
     scene_id = scene_id or str(manifest.get("object_id") or package_dir.name)
     scene_root = output_root / scene_id
+
+    # Resolve captions before wiping scene_root: callers often store caption.h5
+    # under ``<output_root>/<scene_id>/captions/...``, which would otherwise be
+    # deleted by the rmtree below.
+    caption_h5_resolved: Path | None = None
+    caption_bytes: bytes | None = None
+    if caption_h5 is not None:
+        caption_h5_resolved = Path(caption_h5).expanduser().resolve()
+        if not caption_h5_resolved.is_file():
+            raise FileNotFoundError(f"caption HDF5 does not exist: {caption_h5_resolved}")
+        caption_bytes = caption_h5_resolved.read_bytes()
+
     if scene_root.exists():
         shutil.rmtree(scene_root)
     scene_root.mkdir(parents=True)
@@ -273,7 +285,15 @@ def prepare_worldact_object_inputs(
             text_encoder_max_sequence_length=text_encoder_max_sequence_length,
         )
     else:
-        caption_info = _copy_valid_caption_h5(Path(caption_h5).resolve(), caption_path)
+        assert caption_bytes is not None
+        caption_path.parent.mkdir(parents=True, exist_ok=True)
+        caption_path.write_bytes(caption_bytes)
+        caption_info = _validate_caption_h5(caption_path)
+        if caption_h5_resolved is not None:
+            caption_info = {
+                **caption_info,
+                "source_caption_h5": str(caption_h5_resolved),
+            }
 
     camera_scale = float(metric_scale) * DEFAULT_CAMERA_CONDITIONING_SCALE
     split_entry = {
@@ -353,51 +373,64 @@ def _render_target_views(
     scene = GaussianScene.from_ply(ply_path)
     scene.params = scene.params.to(render_device)
     stats: list[dict[str, Any]] = []
-    with torch.inference_mode():
-        for spec in frame_specs:
-            intr = dict(spec["intrinsics"])
-            intr.pop("_pad_ltrb", None)
-            w, h = int(intr["w"]), int(intr["h"])
-            c2w = torch.as_tensor(spec["c2w_opencv"], dtype=torch.float32, device=render_device)
-            intrinsic = torch.tensor(
-                [
-                    [float(intr["fl_x"]), 0.0, float(intr["cx"])],
-                    [0.0, float(intr["fl_y"]), float(intr["cy"])],
-                    [0.0, 0.0, 1.0],
-                ],
-                dtype=torch.float32,
-                device=render_device,
-            )
-            camera = CameraPose(
-                extrinsic=torch.linalg.inv(c2w),
-                intrinsic=intrinsic,
-                width=w,
-                height=h,
-            )
-            view = scene.render(camera)
-            alpha = view.alpha.float().clamp(0.0, 1.0)
-            if not bool(torch.isfinite(alpha).all()) or not bool(torch.isfinite(view.rgb).all()):
-                raise RuntimeError(f"non-finite target render for {spec['name']}")
-            visible_ratio = float((alpha > 0.01).float().mean().item())
-            if visible_ratio <= 1e-5:
-                raise RuntimeError(
-                    f"target render {spec['name']} has empty alpha; check PLY/camera coordinates"
+    try:
+        with torch.inference_mode():
+            for spec in frame_specs:
+                intr = dict(spec["intrinsics"])
+                intr.pop("_pad_ltrb", None)
+                w, h = int(intr["w"]), int(intr["h"])
+                c2w = torch.as_tensor(spec["c2w_opencv"], dtype=torch.float32, device=render_device)
+                intrinsic = torch.tensor(
+                    [
+                        [float(intr["fl_x"]), 0.0, float(intr["cx"])],
+                        [0.0, float(intr["fl_y"]), float(intr["cy"])],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    dtype=torch.float32,
+                    device=render_device,
                 )
+                camera = CameraPose(
+                    extrinsic=torch.linalg.inv(c2w),
+                    intrinsic=intrinsic,
+                    width=w,
+                    height=h,
+                )
+                view = scene.render(camera)
+                alpha = view.alpha.float().clamp(0.0, 1.0)
+                if not bool(torch.isfinite(alpha).all()) or not bool(torch.isfinite(view.rgb).all()):
+                    raise RuntimeError(f"non-finite target render for {spec['name']}")
+                visible_ratio = float((alpha > 0.01).float().mean().item())
+                if visible_ratio <= 1e-5:
+                    raise RuntimeError(
+                        f"target render {spec['name']} has empty alpha; check PLY/camera coordinates"
+                    )
 
-            # The shared WorldAct rasterizer uses a white background. Subtract
-            # its (1-alpha) contribution to recover premultiplied RGB on black.
-            rgb_black = (view.rgb.float() - (1.0 - alpha).unsqueeze(-1)).clamp(0.0, 1.0)
-            rgb_u8 = (rgb_black * 255.0).round().to(torch.uint8).cpu().numpy()
-            alpha_u8 = (alpha * 255.0).round().to(torch.uint8).cpu().numpy()
-            PILImage.fromarray(rgb_u8, mode="RGB").save(render_dir / spec["name"])
-            PILImage.fromarray(alpha_u8, mode="L").save(opacity_dir / spec["name"])
-            stats.append(
-                {
-                    "name": spec["name"],
-                    "visible_ratio": visible_ratio,
-                    "alpha_max": float(alpha.max().item()),
-                }
-            )
+                # The shared WorldAct rasterizer uses a white background. Subtract
+                # its (1-alpha) contribution to recover premultiplied RGB on black.
+                rgb_black = (view.rgb.float() - (1.0 - alpha).unsqueeze(-1)).clamp(0.0, 1.0)
+                rgb_u8 = (rgb_black * 255.0).round().to(torch.uint8).cpu().numpy()
+                alpha_u8 = (alpha * 255.0).round().to(torch.uint8).cpu().numpy()
+                PILImage.fromarray(rgb_u8, mode="RGB").save(render_dir / spec["name"])
+                PILImage.fromarray(alpha_u8, mode="L").save(opacity_dir / spec["name"])
+                stats.append(
+                    {
+                        "name": spec["name"],
+                        "visible_ratio": visible_ratio,
+                        "alpha_max": float(alpha.max().item()),
+                    }
+                )
+    finally:
+        del scene
+        try:
+            from model_training.utils.gpu_cleanup import release_cuda_memory
+
+            release_cuda_memory()
+        except Exception:
+            import gc
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     return stats
 
 
@@ -705,36 +738,79 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    prepared = prepare_worldact_object_inputs(
-        args.package_dir,
-        args.output_root,
-        scene_id=args.scene_id,
-        initialization_mode=args.initialization_mode,
-        metric_scale=args.metric_scale,
-        placeholder_renders=not args.no_placeholder_renders,
-        render_target_views=not args.no_target_rendering,
-        target_render_device=args.target_render_device,
-        caption_text=args.caption_text,
-        caption_h5=args.caption_h5,
-        text_encoder_model_id=args.text_encoder_model_id,
-        text_encoder_max_sequence_length=args.text_encoder_max_sequence_length,
-    )
-    print(
-        json.dumps(
-            {
-                "scene_id": prepared.scene_id,
-                "scene_root": str(prepared.scene_root),
-                "split_path": str(prepared.split_path),
-                "num_anchors": prepared.num_anchors,
-                "num_targets": prepared.num_targets,
-                "selected_indices": prepared.selected_indices,
-                "target_indices": prepared.target_indices,
-            },
-            indent=2,
+    try:
+        prepared = prepare_worldact_object_inputs(
+            args.package_dir,
+            args.output_root,
+            scene_id=args.scene_id,
+            initialization_mode=args.initialization_mode,
+            metric_scale=args.metric_scale,
+            placeholder_renders=not args.no_placeholder_renders,
+            render_target_views=not args.no_target_rendering,
+            target_render_device=args.target_render_device,
+            caption_text=args.caption_text,
+            caption_h5=args.caption_h5,
+            text_encoder_model_id=args.text_encoder_model_id,
+            text_encoder_max_sequence_length=args.text_encoder_max_sequence_length,
         )
-    )
-    return 0
+        print(
+            json.dumps(
+                {
+                    "scene_id": prepared.scene_id,
+                    "scene_root": str(prepared.scene_root),
+                    "split_path": str(prepared.split_path),
+                    "num_anchors": prepared.num_anchors,
+                    "num_targets": prepared.num_targets,
+                    "selected_indices": prepared.selected_indices,
+                    "target_indices": prepared.target_indices,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except Exception:
+        _release_cuda_memory_best_effort()
+        raise
+    finally:
+        _release_cuda_memory_best_effort()
+
+
+def _release_cuda_memory_best_effort() -> None:
+    try:
+        from model_training.utils.gpu_cleanup import release_cuda_memory
+
+        release_cuda_memory()
+    except Exception:
+        try:
+            import gc
+
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        from model_training.utils.gpu_cleanup import (
+            cleanup_distributed_cuda,
+            install_termination_cleanup_handlers,
+            restore_signal_handlers,
+        )
+    except ImportError:
+        raise SystemExit(main())
+    previous_signal_handlers = install_termination_cleanup_handlers()
+    try:
+        raise SystemExit(main())
+    finally:
+        try:
+            cleanup_distributed_cuda()
+        finally:
+            restore_signal_handlers(previous_signal_handlers)

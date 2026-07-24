@@ -13,6 +13,7 @@ SCENE_ID=${SCENE_ID:-white_pickup_1_front_views}
 SPLIT_PATH=${SPLIT_PATH:-worldact/outputs/parking_lot_best/artifixer_prepared_stage2/${SCENE_ID}/split.json}
 SAVE_DIR=${SAVE_DIR:-worldact/outputs/parking_lot_best/artifixer_2d_stage2_front_views}
 CONTAINER_NAME=${CONTAINER_NAME:-artifixer-run-front-views-$$}
+NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-4,5,6,7}
 
 art_log_gpu "before-run"
 art_register_container_trap "${CONTAINER_NAME}"
@@ -20,7 +21,7 @@ art_register_container_trap "${CONTAINER_NAME}"
 docker run --rm \
     --name "${CONTAINER_NAME}" \
     --runtime=nvidia \
-    -e NVIDIA_VISIBLE_DEVICES=0,1,2,3 \
+    -e NVIDIA_VISIBLE_DEVICES="${NVIDIA_VISIBLE_DEVICES}" \
     --ipc=host \
     --shm-size=64g \
     --entrypoint bash \
