@@ -193,17 +193,33 @@ def prepare_worldact_object_inputs(
             else:
                 PILImage.new("L", (w, h), color=255).save(opacity_path)
         else:
-            # Targets have no GT RGB in the package; write neutral placeholders.
-            rgb = _pad_resize_image(
-                PILImage.new("RGB", (w, h), color=(32, 32, 32)),
-                (w, h),
-                pads,
-                resample=PILImage.Resampling.BILINEAR,
-            )
+            # Target frames are Stage-1 PLY renders produced by WorldAct. Flat
+            # placeholders condition ArtiFixer on an empty dark scene, so a
+            # missing render is now a hard package error.
+            target_render = package_dir / "target_renders" / spec["name"]
+            target_opacity = package_dir / "target_opacity" / spec["name"]
+            if not target_render.is_file():
+                raise FileNotFoundError(f"missing target render: {target_render}")
+            if not target_opacity.is_file():
+                raise FileNotFoundError(f"missing target opacity: {target_opacity}")
+            with PILImage.open(target_render) as source:
+                rgb = _pad_resize_image(
+                    source.convert("RGB"),
+                    (w, h),
+                    pads,
+                    resample=PILImage.Resampling.BILINEAR,
+                )
             rgb.save(image_path)
             if placeholder_renders:
-                shutil.copy2(image_path, render_path)
-            PILImage.new("L", (w, h), color=255).save(opacity_path)
+                rgb.save(render_path)
+            with PILImage.open(target_opacity) as source:
+                opacity = _pad_resize_image(
+                    source.convert("L"),
+                    (w, h),
+                    pads,
+                    resample=PILImage.Resampling.NEAREST,
+                )
+                opacity.save(opacity_path)
 
         shutil.copy2(image_path, colmap_dir / "images" / spec["name"])
         spec["intrinsics"] = intr  # keep sanitized, pad-free intrinsics on the spec
@@ -272,6 +288,7 @@ def prepare_worldact_object_inputs(
             "selected_indices": selected_indices,
             "target_indices": target_indices,
             "placeholder_renders": placeholder_renders,
+            "target_render_source": "stage1_object_ply",
             "max_pose_roundtrip_error": max(pose_roundtrip_error(s["c2w_opencv"]) for s in frame_specs),
         },
     )
@@ -294,6 +311,9 @@ def _require_package_files(package_dir: Path) -> None:
     missing = [name for name in required if not (package_dir / name).is_file()]
     if missing:
         raise FileNotFoundError(f"object package missing required files: {missing}")
+    for directory in ("target_renders", "target_opacity"):
+        if not (package_dir / directory).is_dir():
+            raise FileNotFoundError(f"object package missing required directory: {directory}")
 
 
 def _intrinsics_from_mapping(frame: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:

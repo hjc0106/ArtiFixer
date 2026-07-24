@@ -17,7 +17,7 @@ def max_3d_steps() -> int:
 
 
 def default_inference_steps() -> int:
-    return int(os.environ.get("ARTIFIXER_NUM_INFERENCE_STEPS", "4"))
+    return int(os.environ.get("ARTIFIXER_NUM_INFERENCE_STEPS", "30"))
 
 
 def resolve_official_config(manifest: PackageManifest) -> dict[str, Any]:

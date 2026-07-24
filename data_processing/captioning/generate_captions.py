@@ -377,13 +377,17 @@ def generate_text_embedding(
     prompt_embeds = text_encoder(text_input_ids.to(text_encoder.device), mask.to(text_encoder.device)).last_hidden_state
 
     # Numpy doesn't have bfloat16 data type, so convert to uint16 for storage
-    return prompt_embeds.squeeze(0)[:seq_lens].view(torch.uint16).cpu().numpy()
+    return prompt_embeds.squeeze(0)[: seq_lens.item()].to(torch.bfloat16).view(torch.uint16).cpu().numpy()
 
 
 def get_text_encoder_and_tokenizer(model_id: str) -> tuple[UMT5EncoderModel, AutoTokenizer]:
     tokenizer = AutoTokenizer.from_pretrained(model_id, subfolder="tokenizer")
-    text_encoder = UMT5EncoderModel.from_pretrained(
-        model_id, subfolder="text_encoder", device_map="auto", torch_dtype=torch.bfloat16
+    # Keep the text encoder on a single GPU. device_map="auto" across multiple GPUs
+    # produces corrupted UMT5 embeddings (≈100x magnitude, near-zero cosine vs single-GPU).
+    text_encoder = (
+        UMT5EncoderModel.from_pretrained(model_id, subfolder="text_encoder", torch_dtype=torch.bfloat16)
+        .to("cuda")
+        .eval()
     )
     return text_encoder, tokenizer
 

@@ -61,6 +61,24 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         self.crossattn_cache = None
         self.neighbor_crossattn_cache = None
 
+    def _compute_device(self) -> torch.device:
+        return next(self.transformer.parameters()).device
+
+    def _offload_vae(self) -> None:
+        """Free VAE weights during denoising; they are only needed for encode/decode."""
+        self.vae.to("cpu")
+        torch.cuda.empty_cache()
+        gc.collect()
+
+    def _restore_vae(self, device: torch.device | str) -> None:
+        self.vae.to(device)
+        torch.cuda.empty_cache()
+
+    def _neighbor_caches_ready(self) -> bool:
+        return bool(self.neighbor_crossattn_cache) and all(
+            bool(entry.get("is_init")) for entry in self.neighbor_crossattn_cache
+        )
+
     def cp_frame_divisor(self, total_latent_frames: int) -> int:
         """CP group size must divide frames_per_block, sink_size, and local_attn_size.
 
@@ -148,7 +166,8 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         progress_bar_leave: bool = True,
         max_neighbors_per_encode: int | None = None,
     ) -> torch.Tensor:
-        condition = self.encode_video_frames(rendered_rgb.to(self.vae.device)).cpu()
+        device = self._compute_device()
+        condition = self.encode_video_frames(rendered_rgb.to(device)).cpu()
 
         batch_size = rendered_rgb.shape[0]
         if neighbors is not None:
@@ -160,9 +179,13 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         if isinstance(prompt, torch.Tensor):
             assert prompt.ndim == 3, "`prompt` has to be a 3D tensor"
             assert prompt.shape[0] == batch_size, "`prompt` batch size has to match `rendered_rgb`"
-            prompt_embeds = prompt.to(self.vae.device)
+            prompt_embeds = prompt.to(device)
         else:
             prompt_embeds = self.get_t5_prompt_embeds(prompt).expand(batch_size, -1, -1)
+
+        # VAE weights are unused while denoising; keep them on CPU to free headroom
+        # for self-attn KV cache and neighbor PRoPE temporaries on 80GB GPUs.
+        self._offload_vae()
 
         # Keyword args from use_exit_flag onward: passing show_progress /
         # progress_bar_leave positionally used to land show_progress on
@@ -188,7 +211,9 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
     @torch.no_grad()
     def decode_latents_to_video(self, latents: torch.Tensor) -> torch.Tensor:
         self.clear_inference_caches()
-        video = self.latents_to_rgb(latents)
+        device = latents.device if latents.is_cuda else self._compute_device()
+        self._restore_vae(device)
+        video = self.latents_to_rgb(latents.to(device))
         return self.video_processor.postprocess_video(video, output_type="pt")
 
     def clear_inference_caches(self) -> None:
@@ -220,6 +245,7 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         progress_bar_leave: bool = True,
     ) -> torch.Tensor:
         batch_size, _, latent_num_frames, latent_height, latent_width = condition.shape
+        device = self._compute_device()
         p_t, p_h, p_w = self.transformer.patch_size
         post_patch_num_frames = latent_num_frames // p_t
         post_patch_height = latent_height // p_h
@@ -247,11 +273,11 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         exit_flag = self._generate_and_sync_exit_flag(num_inference_steps) if use_exit_flag else num_inference_steps - 1
 
         if neighbor_w2cs is not None:
-            neighbor_w2cs = neighbor_w2cs.to(self.vae.device)
+            neighbor_w2cs = neighbor_w2cs.to(device)
         if neighbor_Ks is not None:
-            neighbor_Ks = neighbor_Ks.to(self.vae.device)
+            neighbor_Ks = neighbor_Ks.to(device)
 
-        output = torch.zeros_like(condition, device=self.vae.device)
+        output = torch.zeros_like(condition, device=device)
         for current_num_frames in tqdm(all_num_frames, disable=not show_progress, leave=progress_bar_leave):
             current_end_frame = current_start_frame + current_num_frames
             current_uncompressed_num_frames = (current_num_frames - 1) * self.vae.config.scale_factor_temporal + (
@@ -259,16 +285,16 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
             )
             current_uncompressed_end_frame = current_uncompressed_start_frame + current_uncompressed_num_frames
 
-            chunk_condition = condition[:, :, current_start_frame:current_end_frame].to(self.vae.device)
+            chunk_condition = condition[:, :, current_start_frame:current_end_frame].to(device)
             chunk_opacity = rendered_opacity[:, current_uncompressed_start_frame:current_uncompressed_end_frame].to(
-                self.vae.device
+                device
             )
 
             latents = self.prepare_latents(chunk_condition, chunk_opacity, current_start_frame == 0)
 
-            chunk_camera_rays = camera_rays[:, current_start_frame:current_end_frame].to(self.vae.device)
-            chunk_w2cs = w2cs[:, current_start_frame:current_end_frame].to(self.vae.device)
-            chunk_Ks = Ks[:, current_start_frame:current_end_frame].to(self.vae.device)
+            chunk_camera_rays = camera_rays[:, current_start_frame:current_end_frame].to(device)
+            chunk_w2cs = w2cs[:, current_start_frame:current_end_frame].to(device)
+            chunk_Ks = Ks[:, current_start_frame:current_end_frame].to(device)
 
             transformer_kwargs = dict(
                 hidden_states=latents,
@@ -309,7 +335,7 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                             next_timestep
                             * torch.ones(
                                 (batch_size,),
-                                device=self.vae.device,
+                                device=device,
                                 dtype=torch.long,
                             ),
                         )
@@ -317,6 +343,16 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                     # for getting real output
                     noise_pred = self.transformer(**transformer_kwargs, timestep=timestep.to(latents.dtype))[0]
                     latents = self.scheduler.step(noise_pred, timestep, latents, to_final=True)
+
+                # Neighbor K/V are cached after the first forward; drop the latent
+                # payload so later steps do not keep a second multi-view copy.
+                if neighbors_condition is not None and self._neighbor_caches_ready():
+                    transformer_kwargs["neighbor_hidden_states"] = None
+                    del neighbors_condition
+                    neighbors_condition = None
+                    torch.cuda.empty_cache()
+
+                if should_exit:
                     break
 
             # Step 3.2: record the model's output
@@ -330,12 +366,13 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
 
     def _generate_and_sync_exit_flag(self, num_inference_steps: int) -> int:
         rank = dist.get_rank() if dist.is_initialized() else 0
+        device = self._compute_device()
 
         if rank == 0:
             # Generate random indices
-            exit_flag = torch.randint(low=0, high=num_inference_steps, size=(1,), device=self.vae.device)
+            exit_flag = torch.randint(low=0, high=num_inference_steps, size=(1,), device=device)
         else:
-            exit_flag = torch.empty(1, dtype=torch.long, device=self.vae.device)
+            exit_flag = torch.empty(1, dtype=torch.long, device=device)
 
         if dist.is_initialized():
             dist.broadcast(exit_flag, src=0)  # Broadcast the random indices to all ranks
@@ -346,6 +383,8 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         cp_world_size = self.transformer._cp_world_size
         local_num_frames = num_frames // cp_world_size
         total_tokens = local_num_frames * frame_seq_length
+        device = self._compute_device()
+        dtype = next(self.transformer.parameters()).dtype
 
         # Reuse existing cache if it already has the right shape — just zero it.
         can_reuse = (
@@ -367,16 +406,16 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                 {
                     "k": torch.zeros(
                         [batch_size, total_tokens, block.attn1.heads, block.attn1.inner_dim // block.attn1.heads],
-                        dtype=self.vae.dtype,
-                        device=self.vae.device,
+                        dtype=dtype,
+                        device=device,
                     ),
                     "v": torch.zeros(
                         [batch_size, total_tokens, block.attn1.heads, block.attn1.inner_dim // block.attn1.heads],
-                        dtype=self.vae.dtype,
-                        device=self.vae.device,
+                        dtype=dtype,
+                        device=device,
                     ),
-                    "global_end_index": torch.tensor([0], dtype=torch.long, device=self.vae.device),
-                    "local_end_index": torch.tensor([0], dtype=torch.long, device=self.vae.device),
+                    "global_end_index": torch.tensor([0], dtype=torch.long, device=device),
+                    "local_end_index": torch.tensor([0], dtype=torch.long, device=device),
                 }
                 for block in self.transformer.blocks
             ]
@@ -386,15 +425,16 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         setattr(self, attr_name, cache)
 
     def create_denoising_step_list(self, num_inference_steps: int) -> torch.Tensor:
+        device = self._compute_device()
         denoising_step_list = torch.linspace(
-            1000, 0, num_inference_steps + 1, dtype=torch.long, device=self.vae.device
+            1000, 0, num_inference_steps + 1, dtype=torch.long, device=device
         )[:-1]
 
         # This will change the denoising step list from long type to float type (as in the official self-forcing implementation)
         timesteps = torch.cat(
             (
                 self.scheduler.timesteps,
-                torch.tensor([0], dtype=torch.float32, device=self.vae.device),
+                torch.tensor([0], dtype=torch.float32, device=device),
             )
         )
         denoising_step_list = timesteps[self.scheduler.num_train_timesteps - denoising_step_list]

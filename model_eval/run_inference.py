@@ -16,6 +16,7 @@ import argparse
 import gc
 import math
 import os
+import signal
 import shutil
 from collections.abc import Sequence
 from datetime import timedelta
@@ -66,6 +67,39 @@ EVALSETS = (
     *RECONSTRUCTED_COLMAP_EVALSETS,
     "nerfbusters",
 )
+
+
+def release_inference_resources() -> None:
+    """Best-effort cleanup for normal exits, exceptions, and SIGTERM."""
+
+    if dist.is_initialized():
+        try:
+            dist.destroy_process_group()
+        except Exception as exc:
+            print(f"Warning: failed to destroy distributed process group: {exc}", flush=True)
+
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception as exc:
+            print(f"Warning: torch.cuda.empty_cache() failed: {exc}", flush=True)
+        try:
+            torch.cuda.ipc_collect()
+        except Exception as exc:
+            print(f"Warning: torch.cuda.ipc_collect() failed: {exc}", flush=True)
+
+
+def install_shutdown_signal_handlers() -> None:
+    """Turn cooperative termination signals into Python exits so finally blocks run."""
+
+    def _handle_shutdown(signum, _frame):
+        signal_name = signal.Signals(signum).name
+        print(f"Received {signal_name}; releasing inference resources before exit.", flush=True)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+    signal.signal(signal.SIGINT, _handle_shutdown)
 
 
 def validate_evalset_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -783,6 +817,8 @@ def process_items_with_context_parallel(
 def main(args: argparse.Namespace, dataset_factory=create_dataset, output_dir_factory=get_output_dir):
     rank, world_size, local_rank = init_distributed(args.distributed_timeout_minutes)
     device = torch.device(f"cuda:{local_rank}")
+    pipe = None
+    dataset = None
 
     try:
         if rank == 0:
@@ -823,8 +859,9 @@ def main(args: argparse.Namespace, dataset_factory=create_dataset, output_dir_fa
         if rank == 0:
             print("Done!")
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        pipe = None
+        dataset = None
+        release_inference_resources()
 
 
 def add_inference_args(parser: argparse.ArgumentParser) -> None:
@@ -976,4 +1013,5 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    install_shutdown_signal_handlers()
     main(parse_args())

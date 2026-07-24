@@ -44,6 +44,8 @@ from torch import nn
 
 from model_training.utils.pose_utils import invert_SE3
 
+_INFERENCE_HEAD_CHUNK_SIZE = 1
+
 
 class PropeDotProductAttention(torch.nn.Module):
     """PRoPE attention with precomputed RoPE coefficients."""
@@ -126,6 +128,24 @@ class PropeDotProductAttention(torch.nn.Module):
         assert o.shape == (batch, num_heads, seqlen, head_dim)
         assert self.apply_fn_o is not None
         return self.apply_fn_o(o)
+
+
+def apply_prope_transform(
+    feats: torch.Tensor,
+    transform: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Apply an FP32 PRoPE transform while keeping inference buffers in the input dtype."""
+    if torch.is_grad_enabled() or feats.ndim != 4 or feats.shape[1] <= _INFERENCE_HEAD_CHUNK_SIZE:
+        return transform(feats.float()).to(feats.dtype)
+
+    out = torch.empty_like(feats)
+    for head_start in range(0, feats.shape[1], _INFERENCE_HEAD_CHUNK_SIZE):
+        head_end = min(head_start + _INFERENCE_HEAD_CHUNK_SIZE, feats.shape[1])
+        chunk = feats[:, head_start:head_end].float()
+        transformed = transform(chunk)
+        out[:, head_start:head_end] = transformed.to(feats.dtype)
+        del chunk, transformed
+    return out
 
 
 def _prepare_apply_fns(
@@ -264,6 +284,29 @@ def _apply_block_diagonal(
     funcs, block_sizes = zip(*func_size_pairs)
     assert feats.shape[-1] == sum(block_sizes)
     x_blocks = torch.split(feats, block_sizes, dim=-1)
+
+    # Inference path: materialize one feature block at a time so the peak is the
+    # largest block result rather than a second full-sized FP32 clone.
+    if not torch.is_grad_enabled():
+        out = None
+        for func, x_block in zip(funcs, x_blocks):
+            if feats.ndim == 4 and feats.shape[1] > _INFERENCE_HEAD_CHUNK_SIZE:
+                block_out = torch.empty(
+                    (*feats.shape[:-1], x_block.shape[-1]),
+                    dtype=torch.float32,
+                    device=feats.device,
+                )
+                for head_start in range(0, feats.shape[1], _INFERENCE_HEAD_CHUNK_SIZE):
+                    head_end = min(head_start + _INFERENCE_HEAD_CHUNK_SIZE, feats.shape[1])
+                    block_out[:, head_start:head_end] = func(x_block[:, head_start:head_end])
+            else:
+                block_out = func(x_block)
+            out = block_out if out is None else torch.cat((out, block_out), dim=-1)
+            if out is not block_out:
+                del block_out
+        assert out is not None and out.shape == feats.shape, "Input/output shapes should match."
+        return out
+
     out = torch.empty_like(feats)
     start = 0
     for func, x_block, block_size in zip(funcs, x_blocks, block_sizes):

@@ -23,7 +23,7 @@ from torch.nn.attention import activate_flash_attention_impl, list_flash_attenti
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 from torch.nn.attention.flex_attention import flex_attention as _flex_attention_orig
 
-from model_training.net.prope import PropeDotProductAttention
+from model_training.net.prope import PropeDotProductAttention, apply_prope_transform
 
 # flex_attention kernel_options are set based on GPU arch after _select_attention_config runs.
 _FLEX_KERNEL_OPTIONS: dict[str, str] = {}
@@ -871,11 +871,14 @@ class ArtifixerCrossAttnProcessor:
         key = key.unflatten(2, (attn.heads, -1))
         value = value.unflatten(2, (attn.heads, -1))
 
-        # Add neighbor cross-attention
+        # Add neighbor cross-attention. After the first forward, K/V live in
+        # neighbor_crossattn_cache so neighbor_hidden_states may be freed.
         hidden_states_neighbor = None
-        if neighbor_hidden_states is not None:
+        neighbor_cache_ready = neighbor_crossattn_cache is not None and bool(neighbor_crossattn_cache.get("is_init"))
+        if neighbor_hidden_states is not None or neighbor_cache_ready:
             if neighbor_crossattn_cache is not None:
                 if not neighbor_crossattn_cache["is_init"]:
+                    assert neighbor_hidden_states is not None, "neighbor latents required before cache warm-up"
                     key_neighbor, value_neighbor = _get_added_kv_projections(attn, neighbor_hidden_states)
                     key_neighbor = attn.norm_added_k(key_neighbor)
                     neighbor_crossattn_cache["k"] = key_neighbor
@@ -885,21 +888,23 @@ class ArtifixerCrossAttnProcessor:
                     key_neighbor = neighbor_crossattn_cache["k"]
                     value_neighbor = neighbor_crossattn_cache["v"]
             else:
+                assert neighbor_hidden_states is not None, "neighbor latents required without a cache"
                 key_neighbor, value_neighbor = _get_added_kv_projections(attn, neighbor_hidden_states)
                 key_neighbor = attn.norm_added_k(key_neighbor)
 
             query_neighbor = query
             key_neighbor = key_neighbor.unflatten(2, (attn.heads, -1))
             value_neighbor = value_neighbor.unflatten(2, (attn.heads, -1))
-            query_dtype = query.dtype
 
-            query_neighbor = prope_attn_src._apply_to_q(query.transpose(2, 1).float()).transpose(2, 1).to(query_dtype)
-            key_neighbor = (
-                prope_attn_tgt._apply_to_kv(key_neighbor.transpose(2, 1).float()).transpose(2, 1).to(query_dtype)
-            )
-            value_neighbor = (
-                prope_attn_tgt._apply_to_kv(value_neighbor.transpose(2, 1).float()).transpose(2, 1).to(query_dtype)
-            )
+            query_neighbor = apply_prope_transform(
+                query.transpose(2, 1), prope_attn_src._apply_to_q
+            ).transpose(2, 1)
+            key_neighbor = apply_prope_transform(
+                key_neighbor.transpose(2, 1), prope_attn_tgt._apply_to_kv
+            ).transpose(2, 1)
+            value_neighbor = apply_prope_transform(
+                value_neighbor.transpose(2, 1), prope_attn_tgt._apply_to_kv
+            ).transpose(2, 1)
 
             hidden_states_neighbor = dispatch_attention_fn(
                 query_neighbor,
@@ -911,12 +916,9 @@ class ArtifixerCrossAttnProcessor:
                 backend=self._attention_backend,
             )
 
-            hidden_states_neighbor_dtype = hidden_states_neighbor.dtype
-            hidden_states_neighbor = (
-                prope_attn_src._apply_to_o(hidden_states_neighbor.transpose(2, 1).float())
-                .transpose(2, 1)
-                .to(hidden_states_neighbor_dtype)
-            )
+            hidden_states_neighbor = apply_prope_transform(
+                hidden_states_neighbor.transpose(2, 1), prope_attn_src._apply_to_o
+            ).transpose(2, 1)
 
             hidden_states_neighbor = hidden_states_neighbor.flatten(2, 3)
 
@@ -936,7 +938,10 @@ class ArtifixerCrossAttnProcessor:
         hidden_states = hidden_states.type_as(query)
 
         if hidden_states_neighbor is not None:
-            hidden_states = hidden_states + hidden_states_neighbor * (0 if ignore_neighbors else 1)
+            if not ignore_neighbors:
+                # In-place to avoid a full-sized temporary on memory-tight 80GB runs.
+                hidden_states.add_(hidden_states_neighbor)
+            del hidden_states_neighbor
 
         hidden_states = attn.to_out[0](hidden_states)
         hidden_states = attn.to_out[1](hidden_states)
