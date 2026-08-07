@@ -15,9 +15,9 @@ from model_eval.datasets.reconstructed_colmap_eval import ReconstructedColmapEva
 from model_training.data.utils import NeighborSelectionMode
 
 
-def write_image(path: Path, size: tuple[int, int], mode: str = "RGB") -> None:
+def write_image(path: Path, size: tuple[int, int], mode: str = "RGB", color: int = 0) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new(mode, size).save(path)
+    Image.new(mode, size, color=color).save(path)
 
 
 class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
@@ -26,11 +26,15 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
         image_root = root / "image_root"
         render_dir = root / "renders"
         opacity_dir = root / "opacity"
+        edit_mask_dir = root / "edit_masks"
 
         write_image(image_root / "images/frame_00000.png", (32, 16))
         write_image(image_root / "images/frame_00001.png", (32, 16))
         write_image(render_dir / "00001.png", (64, 32))
         write_image(opacity_dir / "00001.png", (64, 32), mode="L")
+        # Region masks may be authored at a different resolution; loading must
+        # align them to the prepared opacity without softening binary edges.
+        write_image(edit_mask_dir / "00001.png", (32, 16), mode="L", color=255)
 
         transform_matrix = [
             [1.0, 0.0, 0.0, 0.0],
@@ -65,6 +69,7 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
                             "image_root": "image_root",
                             "render_dir": "renders",
                             "opacity_dir": "opacity",
+                            "edit_mask_dir": "edit_masks",
                             "selected_indices_path": "selected_indices.json",
                             "prompt_path": "caption.h5",
                             "camera_scale": 1.0,
@@ -92,12 +97,25 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
                 num_views=1,
                 neighbor_selection_mode=NeighborSelectionMode.CONSECUTIVE,
                 max_test_frames=1,
+                load_edit_masks=True,
             )
             item = dataset[0]
 
         self.assertEqual(tuple(item["rgb_neighbors"].shape[-2:]), (16, 32))
         self.assertEqual(tuple(item["rgb_rendered"].shape[-2:]), (32, 64))
         self.assertEqual(tuple(item["camera_rays"].shape[-3:-1]), tuple(item["rgb_rendered"].shape[-2:]))
+        self.assertEqual(tuple(item["edit_mask"].shape), (1, 32, 64))
+        self.assertTrue(torch.all(item["edit_mask"] == 1))
+
+        metadata = json.loads((root / "split.json").read_text())["test"]["scene"]
+        legacy_scene = ReconstructedColmapEvalDataset._load_scene_metadata(
+            root,
+            "scene",
+            metadata,
+            edit_mask_dir_override=None,
+            load_edit_masks=False,
+        )
+        self.assertIsNone(legacy_scene.edit_mask_dir)
 
 
 if __name__ == "__main__":

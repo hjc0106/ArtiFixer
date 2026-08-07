@@ -240,3 +240,5 @@ outputs/
 _smoke_finalize/
 tmp_*.ply
 worldact/
+worldact_exp/
+*.orig

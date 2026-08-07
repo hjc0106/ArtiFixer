@@ -105,6 +105,8 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         show_progress: bool = False,
         progress_bar_leave: bool = True,
         max_neighbors_per_encode: int | None = None,
+        latent_condition_mask: torch.Tensor | None = None,
+        hard_preserve_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if negative_prompt is not None:
             logger.warning("KV-cache pipeline does not support classifier-free guidance; negative_prompt is ignored.")
@@ -127,6 +129,8 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
             show_progress=show_progress,
             progress_bar_leave=progress_bar_leave,
             max_neighbors_per_encode=max_neighbors_per_encode,
+            latent_condition_mask=latent_condition_mask,
+            hard_preserve_mask=hard_preserve_mask,
         )
         return self.decode_latents_to_video(latents)
 
@@ -147,6 +151,8 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         show_progress: bool = False,
         progress_bar_leave: bool = True,
         max_neighbors_per_encode: int | None = None,
+        latent_condition_mask: torch.Tensor | None = None,
+        hard_preserve_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         condition = self.encode_video_frames(rendered_rgb.to(self.vae.device)).cpu()
 
@@ -183,6 +189,8 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
             use_exit_flag=False,
             show_progress=show_progress,
             progress_bar_leave=progress_bar_leave,
+            latent_condition_mask=latent_condition_mask,
+            hard_preserve_mask=hard_preserve_mask,
         )
 
     @torch.no_grad()
@@ -211,10 +219,12 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         encoded_prompt: torch.Tensor,
         num_inference_steps: int,
         use_exit_flag: bool,
-        # Keyword-only: trailing boolean flags must not bind positionally (a
-        # positional call once silently swapped show_progress into
-        # ignore_neighbors, dropping the reference views).
+        # Keyword-only: masks and trailing boolean flags must not bind
+        # positionally.  Keeping the original positional prefix also protects
+        # existing internal callers of this low-level method.
         *,
+        latent_condition_mask: torch.Tensor | None = None,
+        hard_preserve_mask: torch.Tensor | None = None,
         ignore_neighbors: bool = False,
         show_progress: bool = False,
         progress_bar_leave: bool = True,
@@ -263,8 +273,31 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
             chunk_opacity = rendered_opacity[:, current_uncompressed_start_frame:current_uncompressed_end_frame].to(
                 self.vae.device
             )
+            chunk_latent_condition_mask = (
+                None
+                if latent_condition_mask is None
+                else latent_condition_mask[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
+            chunk_hard_preserve_mask = (
+                None
+                if hard_preserve_mask is None
+                else hard_preserve_mask[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
 
-            latents = self.prepare_latents(chunk_condition, chunk_opacity, current_start_frame == 0)
+            latents = self.prepare_latents(
+                chunk_condition,
+                chunk_opacity,
+                current_start_frame == 0,
+                latent_condition_mask=chunk_latent_condition_mask,
+            )
+            hard_latent_mask = self.prepare_hard_preserve_mask(
+                chunk_hard_preserve_mask,
+                current_start_frame == 0,
+            )
 
             chunk_camera_rays = camera_rays[:, current_start_frame:current_end_frame].to(self.vae.device)
             chunk_w2cs = w2cs[:, current_start_frame:current_end_frame].to(self.vae.device)
@@ -302,10 +335,16 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                     with torch.no_grad():
                         noise_pred = self.transformer(**transformer_kwargs, timestep=timestep.to(latents.dtype))[0]
                         latents = self.scheduler.step(noise_pred, timestep, latents, to_final=True)
+                        latents = self.apply_hard_preserve(latents, chunk_condition, hard_latent_mask)
                         next_timestep = timesteps[index + 1]
                         latents = self.scheduler.add_noise(
                             latents,
-                            self.prepare_latents(chunk_condition, chunk_opacity, current_start_frame == 0),
+                            self.prepare_latents(
+                                chunk_condition,
+                                chunk_opacity,
+                                current_start_frame == 0,
+                                latent_condition_mask=chunk_latent_condition_mask,
+                            ),
                             next_timestep
                             * torch.ones(
                                 (batch_size,),
@@ -313,10 +352,14 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                                 dtype=torch.long,
                             ),
                         )
+                        # ``add_noise`` advances the whole latent tensor, so
+                        # re-apply the hard background clamp after it as well.
+                        latents = self.apply_hard_preserve(latents, chunk_condition, hard_latent_mask)
                 else:
                     # for getting real output
                     noise_pred = self.transformer(**transformer_kwargs, timestep=timestep.to(latents.dtype))[0]
                     latents = self.scheduler.step(noise_pred, timestep, latents, to_final=True)
+                    latents = self.apply_hard_preserve(latents, chunk_condition, hard_latent_mask)
                     break
 
             # Step 3.2: record the model's output

@@ -95,6 +95,7 @@ NVIDIA_VISIBLE_DEVICES=4,5,6,7 \
 | 初始局部 PLY | `.../white_car_2_front_views/initial_object/object_local.ply`（由 Stage2 final 归一化） |
 | 归一化 | `.../white_car_2_front_views/normalization.json`（`world_to_local` / `local_to_world`） |
 | 推理 pred | `.../<SAVE_DIR>/artifixer-14b/.../<SCENE_FRONT>/frames/batch_0000/pred/` |
+| 严格背景 pred（可选） | `.../<SAVE_DIR>/.../<SCENE_FRONT>/frames/batch_0000/pred_composited/`（ROI 外回填 rendered；后续 3D 蒸馏时可替代 `pred/`） |
 | 本地蒸馏输出 | `.../white_car_2_front_views/artifixer3d/` 或 `artifixer3d_<steps>/` |
 | Prepare 配置 | `worldact/configs/artifixer/car_front_views.yaml` |
 
@@ -168,9 +169,91 @@ SAVE_DIR=worldact/outputs/parking_lot_best/artifixer_2d_stage2_front_views_v2_ob
 `--mode front_views --stage-dir <stage1> --ring-elevation-deg 12 --circumradius-scale 1.5 --camera-distance-scale 3.0`  
 成功：`trajectory_qc.json` 中 `"passed": true`；看 `trajectory_preview.jpg`。
 
+在 sphere-ring 模式中，实际近远优先由 `FRONT_VIEWS_EDGE_MARGIN` 的投影适配距离决定。建议为场景局部修复新建近景变体，不覆盖原来的单目标/原场景数据：
+
+```bash
+PREPARED_ROOT=worldact_exp/tank_shed/artifixer_prepared \
+SCENE_ID=tank_shed \
+SCENE_FRONT=tank_shed_front_views_close \
+STAGE_DIR=worldact_exp/tank_shed/input/stage1_shed \
+CAPTION_H5=worldact_exp/tank_shed/artifixer_prepared/_captions/tank_shed/caption_shed_inscene.h5 \
+CAPTION_NAME=caption_shed_inscene.h5 \
+FRONT_VIEWS_EDGE_MARGIN=0.05 \
+ALLOW_ALPHA_EDGE_CONTACT=1 \
+STAGE=regenerate,install_caption \
+./scripts/run_artifixer_front_views_pipeline.sh
+```
+
+该配置保持原来的 32 个方位角、12° 仰角和 60° FOV，仅把当前数据估算的相机半径从约 2.790 降至 2.356（拉近约 15.6%）。`ALLOW_ALPHA_EDGE_CONTACT` 默认仍为 0；这里只因全场景 opacity 本来就接触画面边缘而显式开启。
+
 ### ⑤ 推理
 
-空闲四卡；输出 `pred/` + `rendered/`。
+空闲四卡；默认输出原始生成结果 `pred/` + `rendered/`。为避免低 opacity 的黑色背景被随机 latent 改写，推理支持把真实 opacity 与 latent 编辑区域分开：
+
+```bash
+LATENT_PRESERVE_MODE=object_roi \
+HARD_PRESERVE_BACKGROUND=1 \
+COMPOSITE_OUTSIDE_ROI=1 \
+SAVE_LATENT_MASK_DIAGNOSTICS=1 \
+SAVE_DIR=worldact_exp/tank_pipeline_test/artifixer_front_views_tank24/inference_roi \
+STAGE=infer \
+./scripts/run_artifixer_front_views_pipeline.sh
+```
+
+`object_roi` 模式下，Transformer 仍接收真实 `rendered_opacity`；`latent_condition_mask` 只在物体 ROI 内允许按 opacity 进入噪声，ROI 外初始化为 rendered latent；`hard_preserve_background` 在每个去噪步把 ROI 外 latent 重新钳回 rendered latent。`COMPOSITE_OUTSIDE_ROI=1` 会额外生成 `pred_composited/`，将 ROI 外像素精确取回 `rendered`，而 `pred/` 保持原始模型输出。
+
+可调参数：`LATENT_ROI_ALPHA_THRESHOLD`（默认 0.01）、`LATENT_ROI_DILATE_PIXELS`（默认 16）、`LATENT_ROI_FEATHER_PIXELS`（默认 4）。开启 `SAVE_LATENT_MASK_DIAGNOSTICS=1` 后，场景目录下会保存 `mask_diagnostics/{true_opacity,edit_roi,latent_condition,hard_preserve}/`。建议每种 mask 配置使用不同 `SAVE_DIR`，避免复用旧输出。
+
+此外会生成 `mask_diagnostics/true_opacity_bands/`：`true_opacity` 保留原始灰度值，`true_opacity_bands` 用固定伪彩色区间增强 `0.90–1.00` 的高 opacity 分布，并在目录内保存 `_legend.png`。
+
+#### 场景局部区域 mask 修复
+
+`region_mask` 是与 `object_roi` 隔离的显式局部编辑模式。每个目标帧需要一张同名灰度 PNG：白色表示允许并强制修复，黑色表示严格保留。目录应覆盖 `target_indices.json` 的全部帧，例如：
+
+```text
+edit_masks/
+├── 00000.png
+├── 00001.png
+├── ...
+└── 00031.png
+```
+
+可以用 SAM3 对 prepared rendered targets 批量生成并检查厂房 mask：
+
+```bash
+/home/hongjiacheng/miniconda3/envs/worldact/bin/python \
+  scripts/generate_artifixer_region_masks.py \
+  --prepared-scene worldact_exp/tank_shed/artifixer_prepared/tank_shed_front_views \
+  --prompt "building" \
+  --sam3-confidence 0.01 \
+  --sam3-source-dir /path/to/official/sam3 \
+  --sam3-checkpoint /path/to/sam3.1_multiplex.pt \
+  --install-split
+```
+
+脚本输出 `edit_masks/*.png`、`edit_masks_overlays/*.png` 和 `edit_masks/manifest.json`。应先检查 overlay，避免把地面、植被或坦克纳入白色区域。
+
+针对 `tank_shed_front_views` 的推理命令：
+
+```bash
+PREPARED_ROOT=worldact_exp/tank_shed/artifixer_prepared \
+SCENE_ID=tank_shed \
+SCENE_FRONT=tank_shed_front_views \
+LATENT_PRESERVE_MODE=region_mask \
+REGION_MASK_DIR=worldact_exp/tank_shed/artifixer_prepared/tank_shed_front_views/edit_masks \
+REGION_MASK_THRESHOLD=0.5 \
+REGION_MASK_DILATE_PIXELS=4 \
+REGION_MASK_FEATHER_PIXELS=4 \
+REGION_MASK_EDIT_STRENGTH=1.0 \
+HARD_PRESERVE_BACKGROUND=1 \
+COMPOSITE_OUTSIDE_ROI=1 \
+SAVE_LATENT_MASK_DIAGNOSTICS=1 \
+SAVE_DIR=worldact_exp/tank_shed/artifixer_2d_region_shed \
+STAGE=infer \
+./scripts/run_artifixer_front_views_pipeline.sh
+```
+
+该模式仍把真实 `rendered_opacity` 传给 Transformer，但 latent 初始化使用 `1 - edit_strength × edit_roi`：默认在白色区域完全进入噪声生成，mask 外从初始化到每个去噪步骤都保持 rendered latent。诊断目录会额外包含 `input_edit_mask/`；`pred_composited/` 会在最终像素空间再次精确回填 mask 外 rendered 图像。
 
 ### ⑥ 本地精细化 3DGS（ArtiFixer3D 蒸馏）
 

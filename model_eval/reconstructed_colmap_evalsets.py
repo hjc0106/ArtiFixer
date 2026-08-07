@@ -24,5 +24,7 @@ def create_reconstructed_colmap_dataset(args, selection_mode, max_test_frames, i
         use_target_indices=args.render_trajectory == "trajectory",
         filter_scene_id=args.scene_id,
         generator=None,
+        edit_mask_dir=getattr(args, "region_mask_dir", None),
+        load_edit_masks=getattr(args, "latent_preserve_mode", "opacity") == "region_mask",
         verbose=(rank == 0),
     )

@@ -41,6 +41,33 @@ PREPARE_GPU=${PREPARE_GPU:-${CAPTION_GPU}}
 REGEN_GPU=${REGEN_GPU:-${CAPTION_GPU}}
 INFER_GPUS=${INFER_GPUS:-4,5,6,7}
 
+# Front-view trajectory controls. Defaults preserve the existing isolated-object
+# trajectory; scene-local repair can reduce EDGE_MARGIN to move the same ring closer.
+FRONT_VIEWS_RING_ELEVATION_DEG=${FRONT_VIEWS_RING_ELEVATION_DEG:-12}
+FRONT_VIEWS_CIRCUMRADIUS_SCALE=${FRONT_VIEWS_CIRCUMRADIUS_SCALE:-1.5}
+FRONT_VIEWS_LOOK_AT_UP_BIAS=${FRONT_VIEWS_LOOK_AT_UP_BIAS:-0.08}
+FRONT_VIEWS_EDGE_MARGIN=${FRONT_VIEWS_EDGE_MARGIN:-0.12}
+FRONT_VIEWS_CAMERA_DISTANCE_SCALE=${FRONT_VIEWS_CAMERA_DISTANCE_SCALE:-3.0}
+FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MIN=${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MIN:-2.9}
+FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MAX=${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MAX:-3.2}
+ALLOW_ALPHA_EDGE_CONTACT=${ALLOW_ALPHA_EDGE_CONTACT:-0}
+
+# Latent/background preservation controls for inference. opacity keeps the
+# legacy behavior; object_roi derives an isolated-object ROI from opacity;
+# region_mask loads explicit per-frame local edit masks.
+LATENT_PRESERVE_MODE=${LATENT_PRESERVE_MODE:-opacity}
+LATENT_ROI_ALPHA_THRESHOLD=${LATENT_ROI_ALPHA_THRESHOLD:-0.01}
+LATENT_ROI_DILATE_PIXELS=${LATENT_ROI_DILATE_PIXELS:-16}
+LATENT_ROI_FEATHER_PIXELS=${LATENT_ROI_FEATHER_PIXELS:-4}
+REGION_MASK_DIR=${REGION_MASK_DIR:-}
+REGION_MASK_THRESHOLD=${REGION_MASK_THRESHOLD:-0.5}
+REGION_MASK_DILATE_PIXELS=${REGION_MASK_DILATE_PIXELS:-0}
+REGION_MASK_FEATHER_PIXELS=${REGION_MASK_FEATHER_PIXELS:-4}
+REGION_MASK_EDIT_STRENGTH=${REGION_MASK_EDIT_STRENGTH:-1.0}
+HARD_PRESERVE_BACKGROUND=${HARD_PRESERVE_BACKGROUND:-1}
+COMPOSITE_OUTSIDE_ROI=${COMPOSITE_OUTSIDE_ROI:-0}
+SAVE_LATENT_MASK_DIAGNOSTICS=${SAVE_LATENT_MASK_DIAGNOSTICS:-0}
+
 # Hand-written fallback (used when CAPTION_MODE=text). Includes strict black-void constraints.
 CAPTION_TEXT=${CAPTION_TEXT:-"A clean studio multi-view rendering of a single white sedan with four doors, four wheels, windows, headlights, and a complete closed body. Isolated single car on a pure black background, no floor, no ground plane, no contact shadow, no reflection, no environment, no other objects. The complete vehicle is centered and floating in void black space, with consistent white paint, windows, tires, body shape, and details across all surrounding views. No other vehicles, people, road, parking lot, buildings, text, scenery, ground, shadow, or reflection."}
 
@@ -248,19 +275,27 @@ stage_prepare_scene() {
 }
 
 stage_regenerate() {
+  local trajectory_qc_arg
+  if [[ "${ALLOW_ALPHA_EDGE_CONTACT}" == "1" ]]; then
+    trajectory_qc_arg="--allow-alpha-edge-contact"
+  else
+    trajectory_qc_arg="--no-allow-alpha-edge-contact"
+  fi
   log "④ regenerate front_views -> ${SCENE_FRONT}"
+  log "trajectory: elevation=${FRONT_VIEWS_RING_ELEVATION_DEG} edge_margin=${FRONT_VIEWS_EDGE_MARGIN} circumradius_scale=${FRONT_VIEWS_CIRCUMRADIUS_SCALE} allow_edge_contact=${ALLOW_ALPHA_EDGE_CONTACT}"
   docker_base "$REGEN_GPU" "
     python -u worldact/scripts/regenerate_object_trajectory.py \
       --source-scene ${PREPARED_ROOT}/${SCENE_ID} \
       --output-scene ${PREPARED_ROOT}/${SCENE_FRONT} \
       --mode front_views \
       --stage-dir ${STAGE_DIR} \
-      --ring-elevation-deg 12 \
-      --circumradius-scale 1.5 \
-      --look-at-up-bias 0.08 \
-      --edge-margin 0.12 \
-      --camera-distance-scale 3.0 \
-      --camera-distance-scale-range 2.9 3.2 \
+      --ring-elevation-deg ${FRONT_VIEWS_RING_ELEVATION_DEG} \
+      --circumradius-scale ${FRONT_VIEWS_CIRCUMRADIUS_SCALE} \
+      --look-at-up-bias ${FRONT_VIEWS_LOOK_AT_UP_BIAS} \
+      --edge-margin ${FRONT_VIEWS_EDGE_MARGIN} \
+      --camera-distance-scale ${FRONT_VIEWS_CAMERA_DISTANCE_SCALE} \
+      --camera-distance-scale-range ${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MIN} ${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MAX} \
+      ${trajectory_qc_arg} \
       --replace
   "
   local qc="${PREPARED_ROOT}/${SCENE_FRONT}/trajectory_qc.json"
@@ -304,7 +339,29 @@ PY
 }
 
 stage_infer() {
+  local latent_mask_args="--latent_preserve_mode ${LATENT_PRESERVE_MODE} --latent_roi_alpha_threshold ${LATENT_ROI_ALPHA_THRESHOLD} --latent_roi_dilate_pixels ${LATENT_ROI_DILATE_PIXELS} --latent_roi_feather_pixels ${LATENT_ROI_FEATHER_PIXELS}"
+  local region_mask_dir=""
+  if [[ "${LATENT_PRESERVE_MODE}" == "region_mask" ]]; then
+    region_mask_dir="${REGION_MASK_DIR:-${PREPARED_ROOT}/${SCENE_FRONT}/edit_masks}"
+    [[ -d "${region_mask_dir}" ]] || { echo "missing region mask dir: ${region_mask_dir}" >&2; exit 1; }
+    latent_mask_args+=" --region_mask_dir ${region_mask_dir} --region_mask_threshold ${REGION_MASK_THRESHOLD} --region_mask_dilate_pixels ${REGION_MASK_DILATE_PIXELS} --region_mask_feather_pixels ${REGION_MASK_FEATHER_PIXELS} --region_mask_edit_strength ${REGION_MASK_EDIT_STRENGTH}"
+  fi
+
+  if [[ "${HARD_PRESERVE_BACKGROUND}" == "1" ]]; then
+    latent_mask_args+=" --hard_preserve_background"
+  else
+    latent_mask_args+=" --no-hard_preserve_background"
+  fi
+  if [[ "${COMPOSITE_OUTSIDE_ROI}" == "1" ]]; then
+    latent_mask_args+=" --composite_outside_roi"
+  fi
+  if [[ "${SAVE_LATENT_MASK_DIAGNOSTICS}" == "1" ]]; then
+    latent_mask_args+=" --save_latent_mask_diagnostics"
+  fi
+
   log "⑤ inference on GPUs ${INFER_GPUS}  scene=${SCENE_FRONT}  save=${SAVE_DIR}"
+  log "latent preserve: mode=${LATENT_PRESERVE_MODE} alpha_threshold=${LATENT_ROI_ALPHA_THRESHOLD} dilate=${LATENT_ROI_DILATE_PIXELS} feather=${LATENT_ROI_FEATHER_PIXELS} hard=${HARD_PRESERVE_BACKGROUND} composite=${COMPOSITE_OUTSIDE_ROI}"
+  [[ "${LATENT_PRESERVE_MODE}" != "region_mask" ]] || log "region mask: dir=${region_mask_dir} threshold=${REGION_MASK_THRESHOLD} dilate=${REGION_MASK_DILATE_PIXELS} feather=${REGION_MASK_FEATHER_PIXELS} strength=${REGION_MASK_EDIT_STRENGTH}"
   art_log_gpu "before-infer"
   local split_path="${PREPARED_ROOT}/${SCENE_FRONT}/split.json"
   [[ -f "$split_path" ]] || { echo "missing split: $split_path" >&2; exit 1; }
@@ -358,6 +415,7 @@ stage_infer() {
         --num_inference_steps 4 \\
         --distributed_timeout_minutes 60 \\
         --max_neighbors_per_encode 1 \\
+        ${latent_mask_args} \\
         --save_frame_outputs_only \\
         --replace_if_exists
     "
@@ -368,6 +426,7 @@ main() {
   log "OBJECT_ID=${OBJECT_ID} SCENE_ID=${SCENE_ID} SCENE_FRONT=${SCENE_FRONT}"
   log "CAPTION_MODE=${CAPTION_MODE} CAPTION_H5=${CAPTION_H5}"
   log "SAVE_DIR=${SAVE_DIR} INFER_GPUS=${INFER_GPUS} CAPTION_GPU=${CAPTION_GPU}"
+  log "LATENT_PRESERVE_MODE=${LATENT_PRESERVE_MODE} HARD_PRESERVE_BACKGROUND=${HARD_PRESERVE_BACKGROUND} COMPOSITE_OUTSIDE_ROI=${COMPOSITE_OUTSIDE_ROI}"
   log "STAGE=${STAGE}"
 
   want_stage prepare_package && stage_prepare_package

@@ -41,6 +41,7 @@ from model_eval.dl3dv_reconstruction_evalsets import (
     create_dl3dv_reconstruction_dataset,
     is_dl3dv_reconstruction_evalset,
 )
+from model_eval.opacity_diagnostics import colorize_opacity_bands, save_opacity_band_legend
 from model_eval.reconstructed_colmap_evalsets import (
     DEFAULT_RECONSTRUCTED_COLMAP_NUM_VIEWS,
     RECONSTRUCTED_COLMAP_EVALSETS,
@@ -48,6 +49,10 @@ from model_eval.reconstructed_colmap_evalsets import (
     is_reconstructed_colmap_evalset,
 )
 from model_training.data.utils import NeighborSelectionMode
+from model_training.pipeline.latent_masks import (
+    build_object_roi_masks,
+    build_region_mask_masks,
+)
 from model_training.utils.gpu_cleanup import (
     cleanup_distributed_cuda,
     install_termination_cleanup_handlers,
@@ -83,6 +88,22 @@ def validate_evalset_args(parser: argparse.ArgumentParser, args: argparse.Namesp
         parser.error("--output_fps must be positive")
     if args.num_views is not None and args.num_views <= 0:
         parser.error("--num_views must be positive")
+    if not 0.0 <= args.latent_roi_alpha_threshold <= 1.0:
+        parser.error("--latent_roi_alpha_threshold must be in [0, 1]")
+    if args.latent_roi_dilate_pixels < 0:
+        parser.error("--latent_roi_dilate_pixels must be non-negative")
+    if args.latent_roi_feather_pixels < 0:
+        parser.error("--latent_roi_feather_pixels must be non-negative")
+    if not 0.0 <= args.region_mask_threshold <= 1.0:
+        parser.error("--region_mask_threshold must be in [0, 1]")
+    if args.region_mask_dilate_pixels < 0:
+        parser.error("--region_mask_dilate_pixels must be non-negative")
+    if args.region_mask_feather_pixels < 0:
+        parser.error("--region_mask_feather_pixels must be non-negative")
+    if not 0.0 <= args.region_mask_edit_strength <= 1.0:
+        parser.error("--region_mask_edit_strength must be in [0, 1]")
+    if args.latent_preserve_mode == "region_mask" and not is_reconstructed_colmap_evalset(args.evalset):
+        parser.error("--latent_preserve_mode=region_mask currently requires --evalset reconstructed_colmap")
 
     if is_dl3dv_reconstruction_evalset(args.evalset):
         required_args = ("split_path", "dl3dv_dir", "prompt_dir", "recon_results_dir")
@@ -209,9 +230,13 @@ def _eval_frame_metadata(item: dict) -> tuple[list[bool], list[int], list[int]]:
     return valid_mask, output_indices, frame_indices
 
 
+def output_frame_name(output_index: int) -> str | None:
+    return None if output_index == -1 else f"{output_index:05d}.png"
+
+
 def expected_output_frame_names(item: dict) -> list[str]:
     _, output_indices, _ = _eval_frame_metadata(item)
-    return [f"{idx:05d}.png" for idx in output_indices if idx != -1]
+    return [name for idx in output_indices if (name := output_frame_name(idx)) is not None]
 
 
 def expected_video_frame_names(item: dict) -> list[str]:
@@ -223,16 +248,72 @@ def output_kinds(item: dict) -> tuple[str, ...]:
     return ("pred", "gt", "rendered") if "rgb_gt" in item else ("pred", "rendered")
 
 
-def output_frames_complete(scene_dir: Path, item: dict) -> bool:
+def requested_output_kinds(item: dict, args: argparse.Namespace | None = None) -> tuple[str, ...]:
+    kinds = list(output_kinds(item))
+    if (
+        args is not None
+        and getattr(args, "latent_preserve_mode", "opacity") in {"object_roi", "region_mask"}
+        and getattr(args, "composite_outside_roi", False)
+    ):
+        kinds.append("pred_composited")
+    return tuple(kinds)
+
+
+def requested_mask_diagnostic_kinds(args: argparse.Namespace | None) -> tuple[str, ...]:
+    if (
+        args is None
+        or getattr(args, "latent_preserve_mode", "opacity") not in {"object_roi", "region_mask"}
+        or not getattr(args, "save_latent_mask_diagnostics", False)
+    ):
+        return ()
+    kinds = ["true_opacity", "true_opacity_bands", "edit_roi", "latent_condition"]
+    if getattr(args, "latent_preserve_mode", "opacity") == "region_mask":
+        kinds.append("input_edit_mask")
+    if getattr(args, "hard_preserve_background", True):
+        kinds.append("hard_preserve")
+    return tuple(kinds)
+
+
+def output_frames_complete(
+    scene_dir: Path,
+    item: dict,
+    args: argparse.Namespace | None = None,
+) -> bool:
     names = expected_output_frame_names(item)
     frames_dir = scene_dir / "frames" / "batch_0000"
-    return all((frames_dir / kind / name).is_file() for kind in output_kinds(item) for name in names)
+    return all(
+        (frames_dir / kind / name).is_file()
+        for kind in requested_output_kinds(item, args)
+        for name in names
+    )
 
 
-def output_video_frames_complete(scene_dir: Path, item: dict) -> bool:
+def output_mask_diagnostics_complete(
+    scene_dir: Path,
+    item: dict,
+    args: argparse.Namespace | None,
+) -> bool:
+    names = expected_output_frame_names(item)
+    mask_dir = scene_dir / "mask_diagnostics"
+    return all(
+        (mask_dir / kind / name).is_file()
+        for kind in requested_mask_diagnostic_kinds(args)
+        for name in names
+    )
+
+
+def output_video_frames_complete(
+    scene_dir: Path,
+    item: dict,
+    args: argparse.Namespace | None = None,
+) -> bool:
     names = expected_video_frame_names(item)
     video_frames_dir = scene_dir / "video_frames" / "batch_0000"
-    return all((video_frames_dir / kind / name).is_file() for kind in output_kinds(item) for name in names)
+    return all(
+        (video_frames_dir / kind / name).is_file()
+        for kind in requested_output_kinds(item, args)
+        for name in names
+    )
 
 
 def create_dataset(args, rank: int):
@@ -491,8 +572,12 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     else:
         scene_dir = output_dir / scene_id
 
-    if not args.replace_if_exists and output_frames_complete(scene_dir, item):
-        if args.save_frame_outputs_only or output_video_frames_complete(scene_dir, item):
+    if (
+        not args.replace_if_exists
+        and output_frames_complete(scene_dir, item, args)
+        and output_mask_diagnostics_complete(scene_dir, item, args)
+    ):
+        if args.save_frame_outputs_only or output_video_frames_complete(scene_dir, item, args):
             return
 
     rgb_rendered = item["rgb_rendered"].unsqueeze(0).to(device)
@@ -523,6 +608,43 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     if pad_frames > 0:
         opacity = pad_temporal(opacity, pad_frames, dim=1)
 
+    input_edit_mask = None
+    if args.latent_preserve_mode == "region_mask":
+        if "edit_mask" not in item:
+            raise ValueError("region_mask mode requires a per-frame edit_mask from the dataset")
+        input_edit_mask = item["edit_mask"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        if pad_frames > 0:
+            input_edit_mask = pad_temporal(input_edit_mask, pad_frames, dim=1)
+
+    # Keep true rendered opacity separate from the region in which the model
+    # is allowed to synthesize. The Transformer still receives ``opacity``;
+    # the extra masks only control latent initialization and background clamps.
+    edit_roi = latent_condition_mask = hard_preserve_mask = None
+    if args.latent_preserve_mode == "object_roi":
+        masks = build_object_roi_masks(
+            opacity,
+            alpha_threshold=args.latent_roi_alpha_threshold,
+            dilate_pixels=args.latent_roi_dilate_pixels,
+            feather_pixels=args.latent_roi_feather_pixels,
+        )
+        edit_roi = masks.roi
+        latent_condition_mask = masks.latent_condition_mask
+        if args.hard_preserve_background:
+            hard_preserve_mask = masks.hard_preserve_mask
+    elif args.latent_preserve_mode == "region_mask":
+        assert input_edit_mask is not None
+        masks = build_region_mask_masks(
+            input_edit_mask,
+            threshold=args.region_mask_threshold,
+            dilate_pixels=args.region_mask_dilate_pixels,
+            feather_pixels=args.region_mask_feather_pixels,
+            edit_strength=args.region_mask_edit_strength,
+        )
+        edit_roi = masks.roi
+        latent_condition_mask = masks.latent_condition_mask
+        if args.hard_preserve_background:
+            hard_preserve_mask = masks.hard_preserve_mask
+
     camera_rays = item["camera_rays"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
     latent_pad_frames = target_latent_num_frames - camera_rays.shape[1]
     if latent_pad_frames > 0:
@@ -542,6 +664,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     kwargs = {
         "rendered_rgb": rgb_rendered,
         "rendered_opacity": opacity,
+        "latent_condition_mask": latent_condition_mask,
+        "hard_preserve_mask": hard_preserve_mask,
         "neighbors": rgb_neighbors,
         "camera_rays": camera_rays,
         "w2cs": w2cs,
@@ -559,7 +683,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         if not save_outputs:
             pipe.clear_inference_caches()
             del latents, rgb_gt, rgb_rendered, rgb_neighbors, rgb_neighbors_cpu, encoded_prompt
-            del opacity, camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
+            del opacity, input_edit_mask, edit_roi, latent_condition_mask, hard_preserve_mask
+            del camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
             return
         out = pipe.decode_latents_to_video(latents)
         del latents
@@ -568,7 +693,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
 
     if not save_outputs:
         del out, rgb_gt, rgb_rendered, rgb_neighbors, rgb_neighbors_cpu, encoded_prompt
-        del opacity, camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
+        del opacity, input_edit_mask, edit_roi, latent_condition_mask, hard_preserve_mask
+        del camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
         return
 
     out = out[:, :original_num_frames].cpu()
@@ -584,6 +710,23 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     pred_all = out[0, valid_mask].float().clamp(0, 1)
     gt_all = rgb_gt_out[0, valid_mask].float().clamp(0, 1) if rgb_gt_out is not None else None
     rendered_all = rgb_rendered_out[0, valid_mask].float().clamp(0, 1)
+    opacity_all = opacity[:, :original_num_frames].cpu()[0, valid_mask].float()
+    input_edit_mask_all = (
+        input_edit_mask[:, :original_num_frames].cpu()[0, valid_mask].float()
+        if input_edit_mask is not None
+        else None
+    )
+    roi_all = edit_roi[:, :original_num_frames].cpu()[0, valid_mask].float() if edit_roi is not None else None
+    latent_condition_all = (
+        latent_condition_mask[:, :original_num_frames].cpu()[0, valid_mask].float()
+        if latent_condition_mask is not None
+        else None
+    )
+    hard_preserve_all = (
+        hard_preserve_mask[:, :original_num_frames].cpu()[0, valid_mask].float()
+        if hard_preserve_mask is not None
+        else None
+    )
 
     scene_dir.mkdir(parents=True, exist_ok=True)
 
@@ -608,6 +751,28 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         (frames_dir / subdir).mkdir(parents=True, exist_ok=True)
         if not args.save_frame_outputs_only:
             (video_frames_dir / subdir).mkdir(parents=True, exist_ok=True)
+    composited_frames_dir = frames_dir / "pred_composited"
+    composited_video_frames_dir = video_frames_dir / "pred_composited"
+    if args.composite_outside_roi and roi_all is not None:
+        composited_frames_dir.mkdir(parents=True, exist_ok=True)
+        if not args.save_frame_outputs_only:
+            composited_video_frames_dir.mkdir(parents=True, exist_ok=True)
+
+    mask_outputs = {
+        "true_opacity": opacity_all,
+        "true_opacity_bands": opacity_all,
+        "edit_roi": roi_all,
+        "input_edit_mask": input_edit_mask_all,
+        "latent_condition": latent_condition_all,
+        "hard_preserve": hard_preserve_all,
+    }
+    mask_dirs = {}
+    for name in requested_mask_diagnostic_kinds(args):
+        assert mask_outputs[name] is not None, f"requested mask diagnostic {name} is unavailable"
+        mask_dirs[name] = scene_dir / "mask_diagnostics" / name
+        mask_dirs[name].mkdir(parents=True, exist_ok=True)
+    if "true_opacity_bands" in mask_dirs:
+        save_opacity_band_legend(mask_dirs["true_opacity_bands"] / "_legend.png")
 
     target_h = item.get("target_h")
     target_w = item.get("target_w")
@@ -633,13 +798,38 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
                     rendered_frame.unsqueeze(0), size=(th, tw), mode="bilinear", align_corners=False
                 ).squeeze(0)
 
+        roi_frame = roi_all[frame_idx] if roi_all is not None else None
+        if roi_frame is not None and roi_frame.shape[-2:] != pred_frame.shape[-2:]:
+            roi_frame = F.interpolate(
+                roi_frame[None, None], size=pred_frame.shape[-2:], mode="bilinear", align_corners=False
+            )[0, 0]
+        composited_frame = None
+        if args.composite_outside_roi and roi_frame is not None:
+            composited_frame = pred_frame * roi_frame + rendered_frame * (1.0 - roi_frame)
+
         output_idx = int(output_indices[frame_idx])
-        if output_idx != -1:
-            fname = f"{output_idx:05d}.png"
+        fname = output_frame_name(output_idx)
+        if mask_dirs and fname is not None:
+            for name, mask_dir in mask_dirs.items():
+                mask_frame = mask_outputs[name][frame_idx]
+                if target_h is not None and mask_frame.shape[-2:] != pred_frame.shape[-2:]:
+                    mask_frame = F.interpolate(
+                        mask_frame[None, None], size=pred_frame.shape[-2:], mode="bilinear", align_corners=False
+                    )[0, 0]
+                diagnostic_frame = (
+                    colorize_opacity_bands(mask_frame)
+                    if name == "true_opacity_bands"
+                    else mask_frame.unsqueeze(0).expand(3, -1, -1)
+                )
+                save_image(diagnostic_frame, mask_dir / fname)
+
+        if fname is not None:
             save_image(pred_frame, frames_dir / "pred" / fname)
             if gt_frame is not None:
                 save_image(gt_frame, frames_dir / "gt" / fname)
             save_image(rendered_frame, frames_dir / "rendered" / fname)
+            if composited_frame is not None:
+                save_image(composited_frame, composited_frames_dir / fname)
 
         if not args.save_frame_outputs_only:
             fname = f"{frame_indices[frame_idx]:05d}.png"
@@ -647,6 +837,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
             if gt_frame is not None:
                 save_image(gt_frame, video_frames_dir / "gt" / fname)
             save_image(rendered_frame, video_frames_dir / "rendered" / fname)
+            if composited_frame is not None:
+                save_image(composited_frame, composited_video_frames_dir / fname)
 
     if args.render_diagnostics:
         for diag_name, diag_kwargs in [
@@ -657,6 +849,16 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
                     "rendered_opacity": (
                         torch.zeros_like(kwargs["rendered_opacity"]) if kwargs["rendered_opacity"] is not None else None
                     ),
+                    "latent_condition_mask": (
+                        torch.zeros_like(kwargs["latent_condition_mask"])
+                        if kwargs["latent_condition_mask"] is not None
+                        else None
+                    ),
+                    "hard_preserve_mask": (
+                        torch.zeros_like(kwargs["hard_preserve_mask"])
+                        if kwargs["hard_preserve_mask"] is not None
+                        else None
+                    ),
                 },
             ),
             (
@@ -665,6 +867,16 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
                     "rendered_rgb": torch.zeros_like(kwargs["rendered_rgb"]),
                     "rendered_opacity": (
                         torch.zeros_like(kwargs["rendered_opacity"]) if kwargs["rendered_opacity"] is not None else None
+                    ),
+                    "latent_condition_mask": (
+                        torch.zeros_like(kwargs["latent_condition_mask"])
+                        if kwargs["latent_condition_mask"] is not None
+                        else None
+                    ),
+                    "hard_preserve_mask": (
+                        torch.zeros_like(kwargs["hard_preserve_mask"])
+                        if kwargs["hard_preserve_mask"] is not None
+                        else None
                     ),
                     "neighbors": None,
                 },
@@ -691,7 +903,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
                 del diag_out
 
     del out, rgb_gt_out, rgb_rendered_out, rgb_gt, rgb_rendered, rgb_neighbors, rgb_neighbors_cpu, encoded_prompt
-    del opacity, camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
+    del opacity, input_edit_mask, edit_roi, latent_condition_mask, hard_preserve_mask
+    del camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
 
 
 def finalize_video_outputs(output_dir: Path, fps: int, replace: bool = False) -> None:
@@ -699,7 +912,7 @@ def finalize_video_outputs(output_dir: Path, fps: int, replace: bool = False) ->
         scene_dir = batch_dir.parent.parent
         videos_dir = scene_dir / "videos"
         videos_dir.mkdir(parents=True, exist_ok=True)
-        for kind in ("pred", "gt", "rendered"):
+        for kind in ("pred", "pred_composited", "gt", "rendered"):
             paths = sorted((batch_dir / kind).glob("*.png"))
             output_path = videos_dir / f"{batch_dir.name}_{kind}.mp4"
             if paths and (replace or not output_path.exists()):
@@ -907,6 +1120,76 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--local_attn_size", default=21, type=int)
     parser.add_argument("--sink_size", default=7, type=int)
     parser.add_argument("--render_diagnostics", action="store_true")
+    parser.add_argument(
+        "--latent_preserve_mode",
+        choices=["opacity", "object_roi", "region_mask"],
+        default="opacity",
+        help="Use legacy opacity, an opacity-derived object ROI, or an explicit per-frame region mask.",
+    )
+    parser.add_argument(
+        "--latent_roi_alpha_threshold",
+        type=float,
+        default=0.01,
+        help="Opacity threshold used to seed the object ROI.",
+    )
+    parser.add_argument(
+        "--latent_roi_dilate_pixels",
+        type=int,
+        default=16,
+        help="Spatial dilation radius for the object ROI in rendered pixels.",
+    )
+    parser.add_argument(
+        "--latent_roi_feather_pixels",
+        type=float,
+        default=4.0,
+        help="Average-pool feather radius for the object ROI edge.",
+    )
+    parser.add_argument(
+        "--region_mask_dir",
+        type=Path,
+        default=None,
+        help="Optional override directory containing per-frame region masks named 00000.png, etc.",
+    )
+    parser.add_argument(
+        "--region_mask_threshold",
+        type=float,
+        default=0.5,
+        help="Values at or above this threshold seed the explicit edit region.",
+    )
+    parser.add_argument(
+        "--region_mask_dilate_pixels",
+        type=int,
+        default=0,
+        help="Spatial dilation radius for the explicit edit mask.",
+    )
+    parser.add_argument(
+        "--region_mask_feather_pixels",
+        type=float,
+        default=4.0,
+        help="Average-pool feather radius for the explicit edit mask boundary.",
+    )
+    parser.add_argument(
+        "--region_mask_edit_strength",
+        type=float,
+        default=1.0,
+        help="Noise initialization strength inside the explicit edit mask.",
+    )
+    parser.add_argument(
+        "--hard_preserve_background",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Clamp latent background to the rendered condition after each denoising step.",
+    )
+    parser.add_argument(
+        "--composite_outside_roi",
+        action="store_true",
+        help="Additionally save pred_composited with rendered pixels outside the ROI.",
+    )
+    parser.add_argument(
+        "--save_latent_mask_diagnostics",
+        action="store_true",
+        help="Save edit ROI, latent condition, and hard-preserve mask PNGs.",
+    )
     parser.add_argument("--replace_if_exists", action="store_true")
     parser.add_argument(
         "--render_trajectory",

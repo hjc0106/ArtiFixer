@@ -88,6 +88,8 @@ class ArtifixerPipelineBase(nn.Module, ABC):
         show_progress: bool = False,
         progress_bar_leave: bool = True,
         max_neighbors_per_encode: int | None = None,
+        latent_condition_mask: torch.Tensor | None = None,
+        hard_preserve_mask: torch.Tensor | None = None,
     ) -> torch.Tensor: ...
 
     def rgb_to_latents(self, rgb: torch.Tensor) -> torch.Tensor:
@@ -99,21 +101,43 @@ class ArtifixerPipelineBase(nn.Module, ABC):
         latents = latents / self.latents_std + self.latents_mean
         return self.vae.decode(latents, return_dict=False)[0]
 
-    def prepare_latents(self, condition: torch.Tensor, opacity: torch.Tensor, is_first_chunk: bool) -> torch.Tensor:
-        opacity_for_mixing = (
-            torch.cat([opacity[:, :1].repeat_interleave(3, dim=1), opacity], dim=1).unsqueeze(1)
+    def _pixel_mask_to_latent(
+        self,
+        mask: torch.Tensor,
+        is_first_chunk: bool,
+        *,
+        reduction: str = "max",
+    ) -> torch.Tensor:
+        """Convert a ``(B,T,H,W)`` pixel mask to the VAE latent grid."""
+        if reduction not in {"max", "min"}:
+            raise ValueError(f"unsupported mask reduction: {reduction}")
+        mask_for_pool = (
+            torch.cat([mask[:, :1].repeat_interleave(3, dim=1), mask], dim=1).unsqueeze(1)
             if is_first_chunk
-            else opacity
+            else mask.unsqueeze(1)
         )
-        opacity_for_mixing = torch.nn.functional.max_pool3d(
-            opacity_for_mixing,
+        if reduction == "min":
+            mask_for_pool = 1.0 - mask_for_pool
+        pooled = torch.nn.functional.max_pool3d(
+            mask_for_pool,
             (
                 self.vae.config.scale_factor_temporal,
                 self.vae.config.scale_factor_spatial,
                 self.vae.config.scale_factor_spatial,
             ),
         )
-        latents = condition * opacity_for_mixing + torch.randn_like(condition) * (1 - opacity_for_mixing)
+        return 1.0 - pooled if reduction == "min" else pooled
+
+    def prepare_latents(
+        self,
+        condition: torch.Tensor,
+        opacity: torch.Tensor,
+        is_first_chunk: bool,
+        latent_condition_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        pixel_mask = opacity if latent_condition_mask is None else latent_condition_mask
+        condition_mask = self._pixel_mask_to_latent(pixel_mask, is_first_chunk, reduction="max")
+        latents = condition * condition_mask + torch.randn_like(condition) * (1 - condition_mask)
 
         # CP ranks must start with identical latents — torch.randn_like uses
         # each GPU's local RNG, producing different noise per rank.  Broadcast
@@ -124,6 +148,25 @@ class ArtifixerPipelineBase(nn.Module, ABC):
             dist.broadcast(latents, src=src_rank, group=cp_mesh.get_group())
 
         return latents
+
+    def prepare_hard_preserve_mask(
+        self,
+        hard_preserve_mask: torch.Tensor | None,
+        is_first_chunk: bool,
+    ) -> torch.Tensor | None:
+        if hard_preserve_mask is None:
+            return None
+        return self._pixel_mask_to_latent(hard_preserve_mask, is_first_chunk, reduction="min")
+
+    @staticmethod
+    def apply_hard_preserve(
+        latents: torch.Tensor,
+        condition: torch.Tensor,
+        hard_preserve_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if hard_preserve_mask is None:
+            return latents
+        return condition * hard_preserve_mask + latents * (1.0 - hard_preserve_mask)
 
     def encode_video_frames(self, video_frames: torch.Tensor) -> torch.Tensor:
         batch_size, num_frames, _, height, width = video_frames.shape

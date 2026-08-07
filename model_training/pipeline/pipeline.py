@@ -69,6 +69,8 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
         show_progress: bool = False,
         progress_bar_leave: bool = True,
         max_neighbors_per_encode: int | None = None,
+        latent_condition_mask: torch.Tensor | None = None,
+        hard_preserve_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         condition = self.encode_video_frames(rendered_rgb)
 
@@ -80,7 +82,13 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
         else:
             neighbors_condition = None
 
-        latents = self.prepare_latents(condition, rendered_opacity, True)
+        latents = self.prepare_latents(
+            condition,
+            rendered_opacity,
+            True,
+            latent_condition_mask=latent_condition_mask,
+        )
+        hard_latent_mask = self.prepare_hard_preserve_mask(hard_preserve_mask, True)
 
         if isinstance(prompt, torch.Tensor):
             if prompt.ndim != 3:
@@ -128,6 +136,7 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
                 noise_pred = noise_uncond + text_guidance_scale * (noise_pred - noise_uncond)
 
             latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+            latents = self.apply_hard_preserve(latents, condition, hard_latent_mask)
 
         video = self.latents_to_rgb(latents)
         return self.video_processor.postprocess_video(video, output_type="pt")

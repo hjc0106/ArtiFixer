@@ -9,6 +9,7 @@ The prepared split file stores the exact paths for each scene:
     image_root
     render_dir
     opacity_dir
+    edit_mask_dir (optional; loaded only for explicit region-mask editing)
     selected_indices_path
     target_indices_path (optional; explicit frames to correct)
     prompt_path
@@ -25,6 +26,7 @@ from zipfile import ZipFile
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
 from model_training.data.scene_utils import scene_zip_member
@@ -49,6 +51,7 @@ class ReconstructedColmapScene:
     image_root: Path
     render_dir: Path
     opacity_dir: Path
+    edit_mask_dir: Path | None
     selected_indices_path: Path
     target_indices_path: Path | None
     prompt_paths: list[Path]
@@ -122,6 +125,8 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
         use_target_indices: bool = False,
         filter_scene_id: str | None = None,
         generator: torch.Generator | None = None,
+        edit_mask_dir: Path | None = None,
+        load_edit_masks: bool = False,
         verbose: bool = False,
     ):
         self.generator = generator
@@ -129,6 +134,8 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
         self.neighbor_selection_mode = neighbor_selection_mode
         self.include_all_frames = include_all_frames
         self.use_target_indices = use_target_indices
+        self.edit_mask_dir = edit_mask_dir.resolve() if edit_mask_dir is not None else None
+        self.load_edit_masks = load_edit_masks
 
         self._load_scene_data(split_path, split, filter_scene_id, verbose)
         self._generate_inference_items(num_views, max_test_frames, verbose)
@@ -156,7 +163,13 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
             if filter_scene_id is not None and scene_id != filter_scene_id:
                 continue
 
-            scene = self._load_scene_metadata(split_root, scene_id, metadata)
+            scene = self._load_scene_metadata(
+                split_root,
+                scene_id,
+                metadata,
+                edit_mask_dir_override=self.edit_mask_dir,
+                load_edit_masks=self.load_edit_masks,
+            )
             assert not (
                 self.include_all_frames and scene.target_indices_path is not None and not self.use_target_indices
             ), f"Scene {scene_id!r} is a trajectory split; use --render_trajectory=trajectory, not all_frames"
@@ -169,6 +182,8 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
             )
             if scene.target_indices_path is not None:
                 required_paths = (*required_paths, scene.target_indices_path)
+            if scene.edit_mask_dir is not None:
+                required_paths = (*required_paths, scene.edit_mask_dir)
             for path in (*required_paths, *scene.prompt_paths):
                 if not path.exists():
                     raise FileNotFoundError(f"Prepared scene {scene_id!r} references missing path: {path}")
@@ -181,11 +196,29 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
             print(f"Found {len(self.scene_ids)} scenes with reconstruction renders")
 
     @staticmethod
-    def _load_scene_metadata(split_root: Path, scene_id: str, metadata: dict[str, Any]) -> ReconstructedColmapScene:
+    def _load_scene_metadata(
+        split_root: Path,
+        scene_id: str,
+        metadata: dict[str, Any],
+        *,
+        edit_mask_dir_override: Path | None,
+        load_edit_masks: bool,
+    ) -> ReconstructedColmapScene:
         assert metadata, (
             f"Scene {scene_id!r} is missing prepared metadata. "
             "Re-run data_processing.prepare_colmap_artifixer_inputs with the current code."
         )
+        edit_mask_dir = None
+        if load_edit_masks:
+            if edit_mask_dir_override is not None:
+                edit_mask_dir = edit_mask_dir_override
+            elif "edit_mask_dir" in metadata:
+                edit_mask_dir = resolve_prepared_path(split_root, metadata["edit_mask_dir"], "edit_mask_dir")
+            else:
+                raise ValueError(
+                    f"Scene {scene_id!r} requires edit masks: set --region_mask_dir "
+                    "or add edit_mask_dir to its split metadata"
+                )
         prompt_path = resolve_required_prepared_path(split_root, metadata, "prompt_path")
         has_gt = metadata.get("has_gt", True)
         assert isinstance(has_gt, bool), f"Scene {scene_id!r} has non-boolean has_gt metadata: {has_gt!r}"
@@ -195,6 +228,7 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
             image_root=resolve_required_prepared_path(split_root, metadata, "image_root"),
             render_dir=resolve_required_prepared_path(split_root, metadata, "render_dir"),
             opacity_dir=resolve_required_prepared_path(split_root, metadata, "opacity_dir"),
+            edit_mask_dir=edit_mask_dir,
             selected_indices_path=resolve_required_prepared_path(split_root, metadata, "selected_indices_path"),
             target_indices_path=(
                 resolve_prepared_path(split_root, metadata["target_indices_path"], "target_indices_path")
@@ -366,6 +400,15 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
         # Load opacity
         opacity = load_indexed_frames(scene.opacity_dir, frame_indices, filename_format="{:05d}.png", grayscale=True)
         item["opacity"] = resize_to_multiple_of_16(opacity).squeeze(1)
+
+        # Optional explicit region masks use white=edit and black=preserve.
+        if scene.edit_mask_dir is not None:
+            edit_mask = load_indexed_frames(
+                scene.edit_mask_dir, frame_indices, filename_format="{:05d}.png", grayscale=True
+            )
+            edit_mask = F.interpolate(edit_mask, size=item["opacity"].shape[-2:], mode="nearest")
+            item["edit_mask"] = edit_mask.squeeze(1)
+            assert item["edit_mask"].shape == item["opacity"].shape
 
         # Camera rays condition the target frames, so match the rendered target tensor.
         H, W = item["rgb_rendered"].shape[-2], item["rgb_rendered"].shape[-1]

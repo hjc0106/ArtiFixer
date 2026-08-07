@@ -22,6 +22,8 @@ PIPELINE_PATH = (
 
 KEYWORD_ONLY_FLAGS = {
     "generate_samples_from_batch": (
+        "latent_condition_mask",
+        "hard_preserve_mask",
         "ignore_neighbors",
         "show_progress",
         "progress_bar_leave",
@@ -30,11 +32,15 @@ KEYWORD_ONLY_FLAGS = {
         "show_progress",
         "progress_bar_leave",
         "max_neighbors_per_encode",
+        "latent_condition_mask",
+        "hard_preserve_mask",
     ),
     "forward_inference": (
         "show_progress",
         "progress_bar_leave",
         "max_neighbors_per_encode",
+        "latent_condition_mask",
+        "hard_preserve_mask",
     ),
 }
 
