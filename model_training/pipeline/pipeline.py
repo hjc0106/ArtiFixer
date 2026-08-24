@@ -71,6 +71,24 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
         max_neighbors_per_encode: int | None = None,
         latent_condition_mask: torch.Tensor | None = None,
         hard_preserve_mask: torch.Tensor | None = None,
+        texture_disorder: torch.Tensor | None = None,
+        region_missing: torch.Tensor | None = None,
+        train_aligned_roi: torch.Tensor | None = None,
+        train_aligned_extra_noise_scale: float = 0.15,
+        train_aligned_extra_noise_cap: float = 0.15,
+        train_aligned_support_threshold: float = 0.10,
+        train_aligned_support_gate_start: float = 0.10,
+        train_aligned_support_gate_full: float = 0.35,
+        train_aligned_disorder_gamma: float = 1.0,
+        train_aligned_solid_opacity: float = 0.5,
+        train_aligned_gate_hard_preserve: bool = False,
+        train_aligned_spill_cap: float | None = None,
+        train_aligned_soft_preserve: float = 0.0,
+        train_aligned_high_precision_opacity: float = 0.8,
+        step_preserve_core: torch.Tensor | None = None,
+        step_preserve_ring: torch.Tensor | None = None,
+        step_preserve_core_schedule: tuple[float, ...] | list[float] | None = None,
+        step_preserve_ring_schedule: tuple[float, ...] | list[float] | None = None,
     ) -> torch.Tensor:
         condition = self.encode_video_frames(rendered_rgb)
 
@@ -87,8 +105,46 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
             rendered_opacity,
             True,
             latent_condition_mask=latent_condition_mask,
+            texture_disorder=texture_disorder,
+            train_aligned_roi=train_aligned_roi,
+            train_aligned_extra_noise_scale=train_aligned_extra_noise_scale,
+            train_aligned_extra_noise_cap=train_aligned_extra_noise_cap,
+            train_aligned_support_threshold=train_aligned_support_threshold,
+            train_aligned_support_gate_start=train_aligned_support_gate_start,
+            train_aligned_support_gate_full=train_aligned_support_gate_full,
+            train_aligned_disorder_gamma=train_aligned_disorder_gamma,
+            train_aligned_solid_opacity=train_aligned_solid_opacity,
+            train_aligned_gate_hard_preserve=train_aligned_gate_hard_preserve,
+            train_aligned_spill_cap=train_aligned_spill_cap,
+            train_aligned_soft_preserve=train_aligned_soft_preserve,
+            train_aligned_high_precision_opacity=train_aligned_high_precision_opacity,
+            region_missing=region_missing,
         )
-        hard_latent_mask = self.prepare_hard_preserve_mask(hard_preserve_mask, True)
+        hard_latent_mask = self.prepare_hard_preserve_mask(
+            hard_preserve_mask,
+            True,
+            opacity=rendered_opacity,
+            texture_disorder=texture_disorder,
+            train_aligned_roi=train_aligned_roi,
+            train_aligned_extra_noise_scale=train_aligned_extra_noise_scale,
+            train_aligned_extra_noise_cap=train_aligned_extra_noise_cap,
+            train_aligned_support_threshold=train_aligned_support_threshold,
+            train_aligned_support_gate_start=train_aligned_support_gate_start,
+            train_aligned_support_gate_full=train_aligned_support_gate_full,
+            train_aligned_disorder_gamma=train_aligned_disorder_gamma,
+            train_aligned_solid_opacity=train_aligned_solid_opacity,
+            train_aligned_gate_hard_preserve=train_aligned_gate_hard_preserve,
+            train_aligned_spill_cap=train_aligned_spill_cap,
+            train_aligned_soft_preserve=train_aligned_soft_preserve,
+            train_aligned_high_precision_opacity=train_aligned_high_precision_opacity,
+            region_missing=region_missing,
+        )
+        core_latent_mask = (
+            None if step_preserve_core is None else self.pixel_preserve_to_latent(step_preserve_core, True)
+        )
+        ring_latent_mask = (
+            None if step_preserve_ring is None else self.pixel_preserve_to_latent(step_preserve_ring, True)
+        )
 
         if isinstance(prompt, torch.Tensor):
             if prompt.ndim != 3:
@@ -113,7 +169,7 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
         self.scheduler.set_timesteps(num_inference_steps, device=self.vae.device)
         timesteps = self.scheduler.timesteps
 
-        for t in tqdm(timesteps, disable=not show_progress, leave=progress_bar_leave):
+        for step_index, t in enumerate(tqdm(timesteps, disable=not show_progress, leave=progress_bar_leave)):
             timestep = t.expand(latents.shape[0])
 
             common_kwargs = dict(
@@ -136,7 +192,16 @@ class ArtifixerPipeline(ArtifixerPipelineBase):
                 noise_pred = noise_uncond + text_guidance_scale * (noise_pred - noise_uncond)
 
             latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
-            latents = self.apply_hard_preserve(latents, condition, hard_latent_mask)
+            latents = self.apply_step_preserve(
+                latents,
+                condition,
+                hard_latent_mask,
+                core_latent_mask,
+                ring_latent_mask,
+                step_index,
+                step_preserve_core_schedule,
+                step_preserve_ring_schedule,
+            )
 
         video = self.latents_to_rgb(latents)
         return self.video_processor.postprocess_video(video, output_type="pt")

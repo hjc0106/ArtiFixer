@@ -51,14 +51,52 @@ FRONT_VIEWS_CAMERA_DISTANCE_SCALE=${FRONT_VIEWS_CAMERA_DISTANCE_SCALE:-3.0}
 FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MIN=${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MIN:-2.9}
 FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MAX=${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MAX:-3.2}
 ALLOW_ALPHA_EDGE_CONTACT=${ALLOW_ALPHA_EDGE_CONTACT:-0}
+EMIT_EFFECTIVE_GAUSSIAN_HITS=${EMIT_EFFECTIVE_GAUSSIAN_HITS:-0}
+EMIT_PROJECTED_GAUSSIAN_RESOLUTION=${EMIT_PROJECTED_GAUSSIAN_RESOLUTION:-0}
+EMIT_GAUSSIAN_HITS=${EMIT_GAUSSIAN_HITS:-0}
+EMIT_VISIBLE_GAUSSIAN_HITS=${EMIT_VISIBLE_GAUSSIAN_HITS:-0}
 
 # Latent/background preservation controls for inference. opacity keeps the
 # legacy behavior; object_roi derives an isolated-object ROI from opacity;
-# region_mask loads explicit per-frame local edit masks.
+# repair_priority uses a continuous per-frame score inside that object ROI;
+# region_mask loads explicit per-frame local edit masks;
+# texture_disorder_train_aligned restores training opacity noise and adds a
+# coverage-gated low-precision residual. Default remains opacity.
 LATENT_PRESERVE_MODE=${LATENT_PRESERVE_MODE:-opacity}
 LATENT_ROI_ALPHA_THRESHOLD=${LATENT_ROI_ALPHA_THRESHOLD:-0.01}
 LATENT_ROI_DILATE_PIXELS=${LATENT_ROI_DILATE_PIXELS:-16}
 LATENT_ROI_FEATHER_PIXELS=${LATENT_ROI_FEATHER_PIXELS:-4}
+REPAIR_PRIORITY_DIR=${REPAIR_PRIORITY_DIR:-}
+REPAIR_PRIORITY_STRENGTH=${REPAIR_PRIORITY_STRENGTH:-1.0}
+REPAIR_PRIORITY_PRESERVE_THRESHOLD=${REPAIR_PRIORITY_PRESERVE_THRESHOLD:-0.01}
+REPAIR_PRIORITY_LOW_REFERENCE=${REPAIR_PRIORITY_LOW_REFERENCE:-0.35}
+REPAIR_PRIORITY_MISSING_REFERENCE=${REPAIR_PRIORITY_MISSING_REFERENCE:-0.85}
+REPAIR_PRIORITY_LATENT_LOW_STRENGTH=${REPAIR_PRIORITY_LATENT_LOW_STRENGTH:-0.65}
+REPAIR_PRIORITY_LATENT_MISSING_STRENGTH=${REPAIR_PRIORITY_LATENT_MISSING_STRENGTH:-0.90}
+REPAIR_PRIORITY_COMPOSITE_LOW_STRENGTH=${REPAIR_PRIORITY_COMPOSITE_LOW_STRENGTH:-0.80}
+REPAIR_PRIORITY_COMPOSITE_MISSING_STRENGTH=${REPAIR_PRIORITY_COMPOSITE_MISSING_STRENGTH:-1.0}
+TEXTURE_DISORDER_DIR=${TEXTURE_DISORDER_DIR:-}
+REGION_MISSING_DIR=${REGION_MISSING_DIR:-}
+DISORDER_EXTRA_NOISE_SCALE=${DISORDER_EXTRA_NOISE_SCALE:-0.15}
+DISORDER_EXTRA_NOISE_CAP=${DISORDER_EXTRA_NOISE_CAP:-0.15}
+DISORDER_PRESERVE_THRESHOLD=${DISORDER_PRESERVE_THRESHOLD:-0.02}
+DISORDER_SOLID_OPACITY=${DISORDER_SOLID_OPACITY:-0.5}
+DISORDER_SUPPORT_THRESHOLD=${DISORDER_SUPPORT_THRESHOLD:-0.10}
+DISORDER_SUPPORT_GATE_START=${DISORDER_SUPPORT_GATE_START:-0.10}
+DISORDER_SUPPORT_GATE_FULL=${DISORDER_SUPPORT_GATE_FULL:-0.35}
+DISORDER_GAMMA=${DISORDER_GAMMA:-1.5}
+DISORDER_GATE_HARD_PRESERVE=${DISORDER_GATE_HARD_PRESERVE:-0}
+DISORDER_SPILL_CAP=${DISORDER_SPILL_CAP:-0.03}
+DISORDER_SOFT_PRESERVE=${DISORDER_SOFT_PRESERVE:-0}
+DISORDER_HIGH_PRECISION_OPACITY=${DISORDER_HIGH_PRECISION_OPACITY:-0.8}
+ROI_ZOOM=${ROI_ZOOM:-0}
+ROI_ZOOM_CONTEXT_SCALE=${ROI_ZOOM_CONTEXT_SCALE:-1.15}
+ROI_ZOOM_MIN_SIDE=${ROI_ZOOM_MIN_SIDE:-64}
+DISORDER_HIGH_CORE_ERODE=${DISORDER_HIGH_CORE_ERODE:-4}
+DISORDER_TRANSITION_RING=${DISORDER_TRANSITION_RING:-8}
+DISORDER_CORE_PRESERVE_SCHEDULE=${DISORDER_CORE_PRESERVE_SCHEDULE:-}
+DISORDER_RING_PRESERVE_SCHEDULE=${DISORDER_RING_PRESERVE_SCHEDULE:-}
+INFERENCE_SEED=${INFERENCE_SEED:-0}
 REGION_MASK_DIR=${REGION_MASK_DIR:-}
 REGION_MASK_THRESHOLD=${REGION_MASK_THRESHOLD:-0.5}
 REGION_MASK_DILATE_PIXELS=${REGION_MASK_DILATE_PIXELS:-0}
@@ -259,13 +297,41 @@ stage_prepare_scene() {
   [[ -d "$PACKAGE_DIR" ]] || { echo "missing package: $PACKAGE_DIR" >&2; exit 1; }
   [[ -f "$CAPTION_H5" ]] || { echo "missing caption: $CAPTION_H5 (run STAGE=caption)" >&2; exit 1; }
 
+  local gaussian_hits_arg
+  if [[ "${EMIT_GAUSSIAN_HITS}" == "1" ]]; then
+    gaussian_hits_arg="--emit_gaussian_hits"
+  else
+    gaussian_hits_arg=""
+  fi
+  local visible_gaussian_hits_arg
+  if [[ "${EMIT_VISIBLE_GAUSSIAN_HITS}" == "1" ]]; then
+    visible_gaussian_hits_arg="--emit_visible_gaussian_hits"
+  else
+    visible_gaussian_hits_arg=""
+  fi
+  local effective_gaussian_hits_arg
+  if [[ "${EMIT_EFFECTIVE_GAUSSIAN_HITS}" == "1" ]]; then
+    effective_gaussian_hits_arg="--emit_effective_gaussian_hits"
+  else
+    effective_gaussian_hits_arg=""
+  fi
+  local projected_resolution_arg
+  if [[ "${EMIT_PROJECTED_GAUSSIAN_RESOLUTION}" == "1" ]]; then
+    projected_resolution_arg="--emit_projected_gaussian_resolution"
+  else
+    projected_resolution_arg=""
+  fi
   docker_base "$PREPARE_GPU" "
     python -m data_processing.worldact_object_inputs \
       --package_dir ${PACKAGE_DIR} \
       --output_root ${PREPARED_ROOT} \
       --scene_id ${SCENE_ID} \
       --caption_h5 ${CAPTION_H5} \
-      --target_render_device cuda
+      --target_render_device cuda \
+      ${gaussian_hits_arg} \
+      ${visible_gaussian_hits_arg} \
+      ${effective_gaussian_hits_arg} \
+      ${projected_resolution_arg}
   "
   [[ -f "${PREPARED_ROOT}/${SCENE_ID}/split.json" ]] || {
     echo "prepare scene failed: no split.json" >&2
@@ -280,6 +346,30 @@ stage_regenerate() {
     trajectory_qc_arg="--allow-alpha-edge-contact"
   else
     trajectory_qc_arg="--no-allow-alpha-edge-contact"
+  fi
+  local gaussian_hits_arg
+  if [[ "${EMIT_GAUSSIAN_HITS}" == "1" ]]; then
+    gaussian_hits_arg="--emit_gaussian_hits"
+  else
+    gaussian_hits_arg=""
+  fi
+  local visible_gaussian_hits_arg
+  if [[ "${EMIT_VISIBLE_GAUSSIAN_HITS}" == "1" ]]; then
+    visible_gaussian_hits_arg="--emit_visible_gaussian_hits"
+  else
+    visible_gaussian_hits_arg=""
+  fi
+  local effective_gaussian_hits_arg
+  if [[ "${EMIT_EFFECTIVE_GAUSSIAN_HITS}" == "1" ]]; then
+    effective_gaussian_hits_arg="--emit_effective_gaussian_hits"
+  else
+    effective_gaussian_hits_arg=""
+  fi
+  local projected_resolution_arg
+  if [[ "${EMIT_PROJECTED_GAUSSIAN_RESOLUTION}" == "1" ]]; then
+    projected_resolution_arg="--emit_projected_gaussian_resolution"
+  else
+    projected_resolution_arg=""
   fi
   log "④ regenerate front_views -> ${SCENE_FRONT}"
   log "trajectory: elevation=${FRONT_VIEWS_RING_ELEVATION_DEG} edge_margin=${FRONT_VIEWS_EDGE_MARGIN} circumradius_scale=${FRONT_VIEWS_CIRCUMRADIUS_SCALE} allow_edge_contact=${ALLOW_ALPHA_EDGE_CONTACT}"
@@ -296,6 +386,10 @@ stage_regenerate() {
       --camera-distance-scale ${FRONT_VIEWS_CAMERA_DISTANCE_SCALE} \
       --camera-distance-scale-range ${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MIN} ${FRONT_VIEWS_CAMERA_DISTANCE_SCALE_MAX} \
       ${trajectory_qc_arg} \
+      ${gaussian_hits_arg} \
+      ${visible_gaussian_hits_arg} \
+      ${effective_gaussian_hits_arg} \
+      ${projected_resolution_arg} \
       --replace
   "
   local qc="${PREPARED_ROOT}/${SCENE_FRONT}/trajectory_qc.json"
@@ -340,6 +434,42 @@ PY
 
 stage_infer() {
   local latent_mask_args="--latent_preserve_mode ${LATENT_PRESERVE_MODE} --latent_roi_alpha_threshold ${LATENT_ROI_ALPHA_THRESHOLD} --latent_roi_dilate_pixels ${LATENT_ROI_DILATE_PIXELS} --latent_roi_feather_pixels ${LATENT_ROI_FEATHER_PIXELS}"
+  local repair_priority_dir=""
+  if [[ "${LATENT_PRESERVE_MODE}" == "repair_priority" ]]; then
+    repair_priority_dir="${REPAIR_PRIORITY_DIR:-${PREPARED_ROOT}/${SCENE_FRONT}/recon_results/${SCENE_FRONT}/reconstruction/${SCENE_FRONT}/ours_0/repair_priority}"
+    [[ -d "${repair_priority_dir}" ]] || { echo "missing repair priority dir: ${repair_priority_dir}" >&2; exit 1; }
+    latent_mask_args+=" --repair_priority_dir ${repair_priority_dir} --repair_priority_strength ${REPAIR_PRIORITY_STRENGTH} --repair_priority_preserve_threshold ${REPAIR_PRIORITY_PRESERVE_THRESHOLD} --repair_priority_low_reference ${REPAIR_PRIORITY_LOW_REFERENCE} --repair_priority_missing_reference ${REPAIR_PRIORITY_MISSING_REFERENCE} --repair_priority_latent_low_strength ${REPAIR_PRIORITY_LATENT_LOW_STRENGTH} --repair_priority_latent_missing_strength ${REPAIR_PRIORITY_LATENT_MISSING_STRENGTH} --repair_priority_composite_low_strength ${REPAIR_PRIORITY_COMPOSITE_LOW_STRENGTH} --repair_priority_composite_missing_strength ${REPAIR_PRIORITY_COMPOSITE_MISSING_STRENGTH}"
+  fi
+
+  local texture_disorder_dir=""
+  if [[ "${LATENT_PRESERVE_MODE}" == "texture_disorder_train_aligned" ]]; then
+    texture_disorder_dir="${TEXTURE_DISORDER_DIR}"
+    [[ -n "${texture_disorder_dir}" ]] || { echo "TEXTURE_DISORDER_DIR must point at region_low_precision/*.npy for texture_disorder_train_aligned" >&2; exit 1; }
+    [[ -d "${texture_disorder_dir}" ]] || { echo "missing texture disorder dir: ${texture_disorder_dir}" >&2; exit 1; }
+    [[ -n "${REGION_MISSING_DIR}" ]] || { echo "REGION_MISSING_DIR must point at region_missing/*.npy for texture_disorder_train_aligned" >&2; exit 1; }
+    [[ -d "${REGION_MISSING_DIR}" ]] || { echo "missing region-missing dir: ${REGION_MISSING_DIR}" >&2; exit 1; }
+    repair_priority_dir="${REPAIR_PRIORITY_DIR}"
+    [[ -n "${repair_priority_dir}" ]] || { echo "REPAIR_PRIORITY_DIR must point at diffusion_edit_priority/*.npy for texture_disorder_train_aligned composite weights" >&2; exit 1; }
+    [[ -d "${repair_priority_dir}" ]] || { echo "missing repair priority dir: ${repair_priority_dir}" >&2; exit 1; }
+    latent_mask_args+=" --texture_disorder_dir ${texture_disorder_dir} --region_missing_dir ${REGION_MISSING_DIR} --disorder_extra_noise_scale ${DISORDER_EXTRA_NOISE_SCALE} --disorder_extra_noise_cap ${DISORDER_EXTRA_NOISE_CAP} --disorder_preserve_threshold ${DISORDER_PRESERVE_THRESHOLD} --disorder_solid_opacity ${DISORDER_SOLID_OPACITY} --disorder_support_threshold ${DISORDER_SUPPORT_THRESHOLD} --disorder_support_gate_start ${DISORDER_SUPPORT_GATE_START} --disorder_support_gate_full ${DISORDER_SUPPORT_GATE_FULL} --disorder_gamma ${DISORDER_GAMMA} --disorder_spill_cap ${DISORDER_SPILL_CAP} --disorder_soft_preserve ${DISORDER_SOFT_PRESERVE} --disorder_high_precision_opacity ${DISORDER_HIGH_PRECISION_OPACITY} --disorder_high_core_erode ${DISORDER_HIGH_CORE_ERODE} --disorder_transition_ring ${DISORDER_TRANSITION_RING} --repair_priority_dir ${repair_priority_dir} --repair_priority_strength ${REPAIR_PRIORITY_STRENGTH} --repair_priority_preserve_threshold ${REPAIR_PRIORITY_PRESERVE_THRESHOLD} --repair_priority_low_reference ${REPAIR_PRIORITY_LOW_REFERENCE} --repair_priority_missing_reference ${REPAIR_PRIORITY_MISSING_REFERENCE} --repair_priority_latent_low_strength ${REPAIR_PRIORITY_LATENT_LOW_STRENGTH} --repair_priority_latent_missing_strength ${REPAIR_PRIORITY_LATENT_MISSING_STRENGTH} --repair_priority_composite_low_strength ${REPAIR_PRIORITY_COMPOSITE_LOW_STRENGTH} --repair_priority_composite_missing_strength ${REPAIR_PRIORITY_COMPOSITE_MISSING_STRENGTH}"
+    if [[ "${ROI_ZOOM}" == "1" ]]; then
+      latent_mask_args+=" --roi_zoom --roi_zoom_context_scale ${ROI_ZOOM_CONTEXT_SCALE} --roi_zoom_min_side ${ROI_ZOOM_MIN_SIDE}"
+    else
+      latent_mask_args+=" --no-roi_zoom"
+    fi
+    if [[ -n "${DISORDER_CORE_PRESERVE_SCHEDULE}" ]]; then
+      latent_mask_args+=" --disorder_core_preserve_schedule ${DISORDER_CORE_PRESERVE_SCHEDULE}"
+    fi
+    if [[ -n "${DISORDER_RING_PRESERVE_SCHEDULE}" ]]; then
+      latent_mask_args+=" --disorder_ring_preserve_schedule ${DISORDER_RING_PRESERVE_SCHEDULE}"
+    fi
+    if [[ "${DISORDER_GATE_HARD_PRESERVE}" == "1" ]]; then
+      latent_mask_args+=" --disorder_gate_hard_preserve"
+    else
+      latent_mask_args+=" --no-disorder_gate_hard_preserve"
+    fi
+  fi
+
   local region_mask_dir=""
   if [[ "${LATENT_PRESERVE_MODE}" == "region_mask" ]]; then
     region_mask_dir="${REGION_MASK_DIR:-${PREPARED_ROOT}/${SCENE_FRONT}/edit_masks}"
@@ -361,6 +491,8 @@ stage_infer() {
 
   log "⑤ inference on GPUs ${INFER_GPUS}  scene=${SCENE_FRONT}  save=${SAVE_DIR}"
   log "latent preserve: mode=${LATENT_PRESERVE_MODE} alpha_threshold=${LATENT_ROI_ALPHA_THRESHOLD} dilate=${LATENT_ROI_DILATE_PIXELS} feather=${LATENT_ROI_FEATHER_PIXELS} hard=${HARD_PRESERVE_BACKGROUND} composite=${COMPOSITE_OUTSIDE_ROI}"
+  [[ "${LATENT_PRESERVE_MODE}" != "repair_priority" ]] || log "repair priority: dir=${repair_priority_dir} strength=${REPAIR_PRIORITY_STRENGTH} preserve<=${REPAIR_PRIORITY_PRESERVE_THRESHOLD} latent=${REPAIR_PRIORITY_LATENT_LOW_STRENGTH}/${REPAIR_PRIORITY_LATENT_MISSING_STRENGTH} composite=${REPAIR_PRIORITY_COMPOSITE_LOW_STRENGTH}/${REPAIR_PRIORITY_COMPOSITE_MISSING_STRENGTH}"
+  [[ "${LATENT_PRESERVE_MODE}" != "texture_disorder_train_aligned" ]] || log "train-aligned disorder: dir=${texture_disorder_dir} missing_dir=${REGION_MISSING_DIR} extra_scale=${DISORDER_EXTRA_NOISE_SCALE} extra_cap=${DISORDER_EXTRA_NOISE_CAP} support_tau=${DISORDER_SUPPORT_THRESHOLD} gate=${DISORDER_SUPPORT_GATE_START}/${DISORDER_SUPPORT_GATE_FULL} gamma=${DISORDER_GAMMA} spill_cap=${DISORDER_SPILL_CAP} soft_preserve=${DISORDER_SOFT_PRESERVE} high_opacity>=${DISORDER_HIGH_PRECISION_OPACITY} gate_hard=${DISORDER_GATE_HARD_PRESERVE} preserve<=${DISORDER_PRESERVE_THRESHOLD} solid>=${DISORDER_SOLID_OPACITY} composite=${REPAIR_PRIORITY_COMPOSITE_LOW_STRENGTH}/${REPAIR_PRIORITY_COMPOSITE_MISSING_STRENGTH} repair_priority_dir=${repair_priority_dir}"
   [[ "${LATENT_PRESERVE_MODE}" != "region_mask" ]] || log "region mask: dir=${region_mask_dir} threshold=${REGION_MASK_THRESHOLD} dilate=${REGION_MASK_DILATE_PIXELS} feather=${REGION_MASK_FEATHER_PIXELS} strength=${REGION_MASK_EDIT_STRENGTH}"
   art_log_gpu "before-infer"
   local split_path="${PREPARED_ROOT}/${SCENE_FRONT}/split.json"
@@ -413,6 +545,7 @@ stage_infer() {
         --inference_pipeline bidirectional \\
         --context_parallel_size 4 \\
         --num_inference_steps 4 \\
+        --inference_seed ${INFERENCE_SEED} \\
         --distributed_timeout_minutes 60 \\
         --max_neighbors_per_encode 1 \\
         ${latent_mask_args} \\

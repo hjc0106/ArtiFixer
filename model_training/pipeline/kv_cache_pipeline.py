@@ -107,6 +107,24 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         max_neighbors_per_encode: int | None = None,
         latent_condition_mask: torch.Tensor | None = None,
         hard_preserve_mask: torch.Tensor | None = None,
+        texture_disorder: torch.Tensor | None = None,
+        region_missing: torch.Tensor | None = None,
+        train_aligned_roi: torch.Tensor | None = None,
+        train_aligned_extra_noise_scale: float = 0.15,
+        train_aligned_extra_noise_cap: float = 0.15,
+        train_aligned_support_threshold: float = 0.10,
+        train_aligned_support_gate_start: float = 0.10,
+        train_aligned_support_gate_full: float = 0.35,
+        train_aligned_disorder_gamma: float = 1.0,
+        train_aligned_solid_opacity: float = 0.5,
+        train_aligned_gate_hard_preserve: bool = False,
+        train_aligned_spill_cap: float | None = None,
+        train_aligned_soft_preserve: float = 0.0,
+        train_aligned_high_precision_opacity: float = 0.8,
+        step_preserve_core: torch.Tensor | None = None,
+        step_preserve_ring: torch.Tensor | None = None,
+        step_preserve_core_schedule: tuple[float, ...] | list[float] | None = None,
+        step_preserve_ring_schedule: tuple[float, ...] | list[float] | None = None,
     ) -> torch.Tensor:
         if negative_prompt is not None:
             logger.warning("KV-cache pipeline does not support classifier-free guidance; negative_prompt is ignored.")
@@ -131,6 +149,24 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
             max_neighbors_per_encode=max_neighbors_per_encode,
             latent_condition_mask=latent_condition_mask,
             hard_preserve_mask=hard_preserve_mask,
+            texture_disorder=texture_disorder,
+            region_missing=region_missing,
+            train_aligned_roi=train_aligned_roi,
+            train_aligned_extra_noise_scale=train_aligned_extra_noise_scale,
+            train_aligned_extra_noise_cap=train_aligned_extra_noise_cap,
+            train_aligned_support_threshold=train_aligned_support_threshold,
+            train_aligned_support_gate_start=train_aligned_support_gate_start,
+            train_aligned_support_gate_full=train_aligned_support_gate_full,
+            train_aligned_disorder_gamma=train_aligned_disorder_gamma,
+            train_aligned_solid_opacity=train_aligned_solid_opacity,
+            train_aligned_gate_hard_preserve=train_aligned_gate_hard_preserve,
+            train_aligned_spill_cap=train_aligned_spill_cap,
+            train_aligned_soft_preserve=train_aligned_soft_preserve,
+            train_aligned_high_precision_opacity=train_aligned_high_precision_opacity,
+            step_preserve_core=step_preserve_core,
+            step_preserve_ring=step_preserve_ring,
+            step_preserve_core_schedule=step_preserve_core_schedule,
+            step_preserve_ring_schedule=step_preserve_ring_schedule,
         )
         return self.decode_latents_to_video(latents)
 
@@ -153,6 +189,24 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         max_neighbors_per_encode: int | None = None,
         latent_condition_mask: torch.Tensor | None = None,
         hard_preserve_mask: torch.Tensor | None = None,
+        texture_disorder: torch.Tensor | None = None,
+        region_missing: torch.Tensor | None = None,
+        train_aligned_roi: torch.Tensor | None = None,
+        train_aligned_extra_noise_scale: float = 0.15,
+        train_aligned_extra_noise_cap: float = 0.15,
+        train_aligned_support_threshold: float = 0.10,
+        train_aligned_support_gate_start: float = 0.10,
+        train_aligned_support_gate_full: float = 0.35,
+        train_aligned_disorder_gamma: float = 1.0,
+        train_aligned_solid_opacity: float = 0.5,
+        train_aligned_gate_hard_preserve: bool = False,
+        train_aligned_spill_cap: float | None = None,
+        train_aligned_soft_preserve: float = 0.0,
+        train_aligned_high_precision_opacity: float = 0.8,
+        step_preserve_core: torch.Tensor | None = None,
+        step_preserve_ring: torch.Tensor | None = None,
+        step_preserve_core_schedule: tuple[float, ...] | list[float] | None = None,
+        step_preserve_ring_schedule: tuple[float, ...] | list[float] | None = None,
     ) -> torch.Tensor:
         condition = self.encode_video_frames(rendered_rgb.to(self.vae.device)).cpu()
 
@@ -191,6 +245,24 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
             progress_bar_leave=progress_bar_leave,
             latent_condition_mask=latent_condition_mask,
             hard_preserve_mask=hard_preserve_mask,
+            texture_disorder=texture_disorder,
+            region_missing=region_missing,
+            train_aligned_roi=train_aligned_roi,
+            train_aligned_extra_noise_scale=train_aligned_extra_noise_scale,
+            train_aligned_extra_noise_cap=train_aligned_extra_noise_cap,
+            train_aligned_support_threshold=train_aligned_support_threshold,
+            train_aligned_support_gate_start=train_aligned_support_gate_start,
+            train_aligned_support_gate_full=train_aligned_support_gate_full,
+            train_aligned_disorder_gamma=train_aligned_disorder_gamma,
+            train_aligned_solid_opacity=train_aligned_solid_opacity,
+            train_aligned_gate_hard_preserve=train_aligned_gate_hard_preserve,
+            train_aligned_spill_cap=train_aligned_spill_cap,
+            train_aligned_soft_preserve=train_aligned_soft_preserve,
+            train_aligned_high_precision_opacity=train_aligned_high_precision_opacity,
+            step_preserve_core=step_preserve_core,
+            step_preserve_ring=step_preserve_ring,
+            step_preserve_core_schedule=step_preserve_core_schedule,
+            step_preserve_ring_schedule=step_preserve_ring_schedule,
         )
 
     @torch.no_grad()
@@ -225,6 +297,24 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
         *,
         latent_condition_mask: torch.Tensor | None = None,
         hard_preserve_mask: torch.Tensor | None = None,
+        texture_disorder: torch.Tensor | None = None,
+        region_missing: torch.Tensor | None = None,
+        train_aligned_roi: torch.Tensor | None = None,
+        train_aligned_extra_noise_scale: float = 0.15,
+        train_aligned_extra_noise_cap: float = 0.15,
+        train_aligned_support_threshold: float = 0.10,
+        train_aligned_support_gate_start: float = 0.10,
+        train_aligned_support_gate_full: float = 0.35,
+        train_aligned_disorder_gamma: float = 1.0,
+        train_aligned_solid_opacity: float = 0.5,
+        train_aligned_gate_hard_preserve: bool = False,
+        train_aligned_spill_cap: float | None = None,
+        train_aligned_soft_preserve: float = 0.0,
+        train_aligned_high_precision_opacity: float = 0.8,
+        step_preserve_core: torch.Tensor | None = None,
+        step_preserve_ring: torch.Tensor | None = None,
+        step_preserve_core_schedule: tuple[float, ...] | list[float] | None = None,
+        step_preserve_ring_schedule: tuple[float, ...] | list[float] | None = None,
         ignore_neighbors: bool = False,
         show_progress: bool = False,
         progress_bar_leave: bool = True,
@@ -287,16 +377,80 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                     :, current_uncompressed_start_frame:current_uncompressed_end_frame
                 ].to(self.vae.device)
             )
+            chunk_texture_disorder = (
+                None
+                if texture_disorder is None
+                else texture_disorder[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
+            chunk_region_missing = (
+                None
+                if region_missing is None
+                else region_missing[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
+            chunk_train_aligned_roi = (
+                None
+                if train_aligned_roi is None
+                else train_aligned_roi[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
+            chunk_step_preserve_core = (
+                None
+                if step_preserve_core is None
+                else step_preserve_core[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
+            chunk_step_preserve_ring = (
+                None
+                if step_preserve_ring is None
+                else step_preserve_ring[
+                    :, current_uncompressed_start_frame:current_uncompressed_end_frame
+                ].to(self.vae.device)
+            )
+            aligned_kwargs = dict(
+                texture_disorder=chunk_texture_disorder,
+                region_missing=chunk_region_missing,
+                train_aligned_roi=chunk_train_aligned_roi,
+                train_aligned_extra_noise_scale=train_aligned_extra_noise_scale,
+                train_aligned_extra_noise_cap=train_aligned_extra_noise_cap,
+                train_aligned_support_threshold=train_aligned_support_threshold,
+                train_aligned_support_gate_start=train_aligned_support_gate_start,
+                train_aligned_support_gate_full=train_aligned_support_gate_full,
+                train_aligned_disorder_gamma=train_aligned_disorder_gamma,
+                train_aligned_solid_opacity=train_aligned_solid_opacity,
+                train_aligned_gate_hard_preserve=train_aligned_gate_hard_preserve,
+                train_aligned_spill_cap=train_aligned_spill_cap,
+                train_aligned_soft_preserve=train_aligned_soft_preserve,
+                train_aligned_high_precision_opacity=train_aligned_high_precision_opacity,
+            )
 
             latents = self.prepare_latents(
                 chunk_condition,
                 chunk_opacity,
                 current_start_frame == 0,
                 latent_condition_mask=chunk_latent_condition_mask,
+                **aligned_kwargs,
             )
             hard_latent_mask = self.prepare_hard_preserve_mask(
                 chunk_hard_preserve_mask,
                 current_start_frame == 0,
+                opacity=chunk_opacity,
+                **aligned_kwargs,
+            )
+            core_latent_mask = (
+                None
+                if chunk_step_preserve_core is None
+                else self.pixel_preserve_to_latent(chunk_step_preserve_core, current_start_frame == 0)
+            )
+            ring_latent_mask = (
+                None
+                if chunk_step_preserve_ring is None
+                else self.pixel_preserve_to_latent(chunk_step_preserve_ring, current_start_frame == 0)
             )
 
             chunk_camera_rays = camera_rays[:, current_start_frame:current_end_frame].to(self.vae.device)
@@ -335,7 +489,16 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                     with torch.no_grad():
                         noise_pred = self.transformer(**transformer_kwargs, timestep=timestep.to(latents.dtype))[0]
                         latents = self.scheduler.step(noise_pred, timestep, latents, to_final=True)
-                        latents = self.apply_hard_preserve(latents, chunk_condition, hard_latent_mask)
+                        latents = self.apply_step_preserve(
+                            latents,
+                            chunk_condition,
+                            hard_latent_mask,
+                            core_latent_mask,
+                            ring_latent_mask,
+                            index,
+                            step_preserve_core_schedule,
+                            step_preserve_ring_schedule,
+                        )
                         next_timestep = timesteps[index + 1]
                         latents = self.scheduler.add_noise(
                             latents,
@@ -344,6 +507,7 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                                 chunk_opacity,
                                 current_start_frame == 0,
                                 latent_condition_mask=chunk_latent_condition_mask,
+                                **aligned_kwargs,
                             ),
                             next_timestep
                             * torch.ones(
@@ -354,12 +518,30 @@ class ArtifixerKvCachePipeline(ArtifixerPipelineBase):
                         )
                         # ``add_noise`` advances the whole latent tensor, so
                         # re-apply the hard background clamp after it as well.
-                        latents = self.apply_hard_preserve(latents, chunk_condition, hard_latent_mask)
+                        latents = self.apply_step_preserve(
+                            latents,
+                            chunk_condition,
+                            hard_latent_mask,
+                            core_latent_mask,
+                            ring_latent_mask,
+                            index,
+                            step_preserve_core_schedule,
+                            step_preserve_ring_schedule,
+                        )
                 else:
                     # for getting real output
                     noise_pred = self.transformer(**transformer_kwargs, timestep=timestep.to(latents.dtype))[0]
                     latents = self.scheduler.step(noise_pred, timestep, latents, to_final=True)
-                    latents = self.apply_hard_preserve(latents, chunk_condition, hard_latent_mask)
+                    latents = self.apply_step_preserve(
+                        latents,
+                        chunk_condition,
+                        hard_latent_mask,
+                        core_latent_mask,
+                        ring_latent_mask,
+                        index,
+                        step_preserve_core_schedule,
+                        step_preserve_ring_schedule,
+                    )
                     break
 
             # Step 3.2: record the model's output

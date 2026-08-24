@@ -24,7 +24,21 @@ def create_reconstructed_colmap_dataset(args, selection_mode, max_test_frames, i
         use_target_indices=args.render_trajectory == "trajectory",
         filter_scene_id=args.scene_id,
         generator=None,
-        edit_mask_dir=getattr(args, "region_mask_dir", None),
-        load_edit_masks=getattr(args, "latent_preserve_mode", "opacity") == "region_mask",
+        edit_mask_dir=(
+            getattr(args, "local_refinement_mask_dir", None)
+            if getattr(args, "latent_preserve_mode", "opacity") == "local_refinement"
+            else getattr(args, "region_mask_dir", None)
+        ),
+        load_edit_masks=getattr(args, "latent_preserve_mode", "opacity") in {"region_mask", "local_refinement"},
+        continuous_edit_masks=getattr(args, "latent_preserve_mode", "opacity") == "local_refinement",
+        repair_priority_dir=getattr(args, "repair_priority_dir", None),
+        load_repair_priority=getattr(args, "latent_preserve_mode", "opacity")
+        in {"repair_priority", "texture_disorder_train_aligned"},
+        texture_disorder_dir=getattr(args, "texture_disorder_dir", None),
+        load_texture_disorder=getattr(args, "latent_preserve_mode", "opacity")
+        == "texture_disorder_train_aligned",
+        region_missing_dir=getattr(args, "region_missing_dir", None),
+        load_region_missing=getattr(args, "latent_preserve_mode", "opacity")
+        == "texture_disorder_train_aligned",
         verbose=(rank == 0),
     )

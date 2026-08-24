@@ -10,6 +10,9 @@ The prepared split file stores the exact paths for each scene:
     render_dir
     opacity_dir
     edit_mask_dir (optional; loaded only for explicit region-mask editing)
+    repair_priority_dir (optional; continuous per-pixel edit strength)
+    texture_disorder_dir (optional; continuous low-precision / disorder score)
+    region_missing_dir (optional; continuous explicit missing-region score)
     selected_indices_path
     target_indices_path (optional; explicit frames to correct)
     prompt_path
@@ -52,6 +55,9 @@ class ReconstructedColmapScene:
     render_dir: Path
     opacity_dir: Path
     edit_mask_dir: Path | None
+    repair_priority_dir: Path | None
+    texture_disorder_dir: Path | None
+    region_missing_dir: Path | None
     selected_indices_path: Path
     target_indices_path: Path | None
     prompt_paths: list[Path]
@@ -104,6 +110,48 @@ def load_frames_from_prepared_paths(image_root: Path, file_paths: list[str]) -> 
         return torch.FloatTensor(np.stack(frames)).permute(0, 3, 1, 2) / 255.0
 
 
+def load_continuous_score_frames(
+    score_dir: Path,
+    frame_indices: list[int],
+    *,
+    label: str,
+    require_npy: bool = False,
+) -> torch.Tensor:
+    """Load continuous per-frame scores, preferring lossless NPY."""
+    frames = []
+    for frame_index in frame_indices:
+        stem = f"{frame_index:05d}"
+        npy_path = score_dir / f"{stem}.npy"
+        png_path = score_dir / f"{stem}.png"
+        if npy_path.is_file():
+            frame = np.asarray(np.load(npy_path, allow_pickle=False), dtype=np.float32)
+            source_path = npy_path
+        elif png_path.is_file():
+            if require_npy:
+                raise FileNotFoundError(
+                    f"Missing lossless {label} frame {npy_path}; refusing 8-bit PNG {png_path}"
+                )
+            with Image.open(png_path) as image:
+                frame = np.asarray(image.convert("L"), dtype=np.float32) / 255.0
+            source_path = png_path
+        else:
+            raise FileNotFoundError(
+                f"Missing {label} frame {stem}: expected {npy_path} or {png_path}"
+            )
+        if frame.ndim != 2:
+            raise ValueError(f"{label} frame must be H x W, got {frame.shape} from {source_path}")
+        if not np.isfinite(frame).all():
+            raise ValueError(f"{label} frame contains non-finite values: {source_path}")
+        frame_min = float(frame.min())
+        frame_max = float(frame.max())
+        if frame_min < -1e-6 or frame_max > 1.0 + 1e-6:
+            raise ValueError(
+                f"{label} values must be in [0, 1], got [{frame_min}, {frame_max}] from {source_path}"
+            )
+        frames.append(np.clip(frame, 0.0, 1.0))
+    return torch.from_numpy(np.stack(frames)).unsqueeze(1)
+
+
 class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
     """
     Dataset for evaluating ArtiFixer on COLMAP-scene reconstruction renders.
@@ -127,6 +175,13 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
         generator: torch.Generator | None = None,
         edit_mask_dir: Path | None = None,
         load_edit_masks: bool = False,
+        continuous_edit_masks: bool = False,
+        repair_priority_dir: Path | None = None,
+        load_repair_priority: bool = False,
+        texture_disorder_dir: Path | None = None,
+        load_texture_disorder: bool = False,
+        region_missing_dir: Path | None = None,
+        load_region_missing: bool = False,
         verbose: bool = False,
     ):
         self.generator = generator
@@ -136,6 +191,13 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
         self.use_target_indices = use_target_indices
         self.edit_mask_dir = edit_mask_dir.resolve() if edit_mask_dir is not None else None
         self.load_edit_masks = load_edit_masks
+        self.continuous_edit_masks = continuous_edit_masks
+        self.repair_priority_dir = repair_priority_dir.resolve() if repair_priority_dir is not None else None
+        self.load_repair_priority = load_repair_priority
+        self.texture_disorder_dir = texture_disorder_dir.resolve() if texture_disorder_dir is not None else None
+        self.load_texture_disorder = load_texture_disorder
+        self.region_missing_dir = region_missing_dir.resolve() if region_missing_dir is not None else None
+        self.load_region_missing = load_region_missing
 
         self._load_scene_data(split_path, split, filter_scene_id, verbose)
         self._generate_inference_items(num_views, max_test_frames, verbose)
@@ -169,6 +231,12 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
                 metadata,
                 edit_mask_dir_override=self.edit_mask_dir,
                 load_edit_masks=self.load_edit_masks,
+                repair_priority_dir_override=self.repair_priority_dir,
+                load_repair_priority=self.load_repair_priority,
+                texture_disorder_dir_override=self.texture_disorder_dir,
+                load_texture_disorder=self.load_texture_disorder,
+                region_missing_dir_override=self.region_missing_dir,
+                load_region_missing=self.load_region_missing,
             )
             assert not (
                 self.include_all_frames and scene.target_indices_path is not None and not self.use_target_indices
@@ -184,6 +252,12 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
                 required_paths = (*required_paths, scene.target_indices_path)
             if scene.edit_mask_dir is not None:
                 required_paths = (*required_paths, scene.edit_mask_dir)
+            if scene.repair_priority_dir is not None:
+                required_paths = (*required_paths, scene.repair_priority_dir)
+            if scene.texture_disorder_dir is not None:
+                required_paths = (*required_paths, scene.texture_disorder_dir)
+            if scene.region_missing_dir is not None:
+                required_paths = (*required_paths, scene.region_missing_dir)
             for path in (*required_paths, *scene.prompt_paths):
                 if not path.exists():
                     raise FileNotFoundError(f"Prepared scene {scene_id!r} references missing path: {path}")
@@ -203,6 +277,12 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
         *,
         edit_mask_dir_override: Path | None,
         load_edit_masks: bool,
+        repair_priority_dir_override: Path | None = None,
+        load_repair_priority: bool = False,
+        texture_disorder_dir_override: Path | None = None,
+        load_texture_disorder: bool = False,
+        region_missing_dir_override: Path | None = None,
+        load_region_missing: bool = False,
     ) -> ReconstructedColmapScene:
         assert metadata, (
             f"Scene {scene_id!r} is missing prepared metadata. "
@@ -219,6 +299,45 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
                     f"Scene {scene_id!r} requires edit masks: set --region_mask_dir "
                     "or add edit_mask_dir to its split metadata"
                 )
+        repair_priority_dir = None
+        if load_repair_priority:
+            if repair_priority_dir_override is not None:
+                repair_priority_dir = repair_priority_dir_override
+            elif "repair_priority_dir" in metadata:
+                repair_priority_dir = resolve_prepared_path(
+                    split_root, metadata["repair_priority_dir"], "repair_priority_dir"
+                )
+            else:
+                raise ValueError(
+                    f"Scene {scene_id!r} requires repair priorities: set --repair_priority_dir "
+                    "or add repair_priority_dir to its split metadata"
+                )
+        texture_disorder_dir = None
+        if load_texture_disorder:
+            if texture_disorder_dir_override is not None:
+                texture_disorder_dir = texture_disorder_dir_override
+            elif "texture_disorder_dir" in metadata:
+                texture_disorder_dir = resolve_prepared_path(
+                    split_root, metadata["texture_disorder_dir"], "texture_disorder_dir"
+                )
+            else:
+                raise ValueError(
+                    f"Scene {scene_id!r} requires texture-disorder scores: set --texture_disorder_dir "
+                    "or add texture_disorder_dir to its split metadata"
+                )
+        region_missing_dir = None
+        if load_region_missing:
+            if region_missing_dir_override is not None:
+                region_missing_dir = region_missing_dir_override
+            elif "region_missing_dir" in metadata:
+                region_missing_dir = resolve_prepared_path(
+                    split_root, metadata["region_missing_dir"], "region_missing_dir"
+                )
+            else:
+                raise ValueError(
+                    f"Scene {scene_id!r} requires missing-region scores: set --region_missing_dir "
+                    "or add region_missing_dir to its split metadata"
+                )
         prompt_path = resolve_required_prepared_path(split_root, metadata, "prompt_path")
         has_gt = metadata.get("has_gt", True)
         assert isinstance(has_gt, bool), f"Scene {scene_id!r} has non-boolean has_gt metadata: {has_gt!r}"
@@ -229,6 +348,9 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
             render_dir=resolve_required_prepared_path(split_root, metadata, "render_dir"),
             opacity_dir=resolve_required_prepared_path(split_root, metadata, "opacity_dir"),
             edit_mask_dir=edit_mask_dir,
+            repair_priority_dir=repair_priority_dir,
+            texture_disorder_dir=texture_disorder_dir,
+            region_missing_dir=region_missing_dir,
             selected_indices_path=resolve_required_prepared_path(split_root, metadata, "selected_indices_path"),
             target_indices_path=(
                 resolve_prepared_path(split_root, metadata["target_indices_path"], "target_indices_path")
@@ -403,12 +525,73 @@ class ReconstructedColmapEvalDataset(torch.utils.data.Dataset):
 
         # Optional explicit region masks use white=edit and black=preserve.
         if scene.edit_mask_dir is not None:
-            edit_mask = load_indexed_frames(
-                scene.edit_mask_dir, frame_indices, filename_format="{:05d}.png", grayscale=True
-            )
-            edit_mask = F.interpolate(edit_mask, size=item["opacity"].shape[-2:], mode="nearest")
+            if self.continuous_edit_masks:
+                edit_mask = load_continuous_score_frames(
+                    scene.edit_mask_dir,
+                    frame_indices,
+                    label="local edit mask",
+                )
+                edit_mask = F.interpolate(
+                    edit_mask,
+                    size=item["opacity"].shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            else:
+                edit_mask = load_indexed_frames(
+                    scene.edit_mask_dir, frame_indices, filename_format="{:05d}.png", grayscale=True
+                )
+                edit_mask = F.interpolate(edit_mask, size=item["opacity"].shape[-2:], mode="nearest")
             item["edit_mask"] = edit_mask.squeeze(1)
             assert item["edit_mask"].shape == item["opacity"].shape
+
+        # Optional continuous repair priority uses high values for stronger editing.
+        if scene.repair_priority_dir is not None:
+            repair_priority = load_continuous_score_frames(
+                scene.repair_priority_dir,
+                frame_indices,
+                label="repair priority",
+            )
+            repair_priority = F.interpolate(
+                repair_priority,
+                size=item["opacity"].shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            item["repair_priority"] = repair_priority.squeeze(1).clamp(0.0, 1.0)
+            assert item["repair_priority"].shape == item["opacity"].shape
+
+        if scene.texture_disorder_dir is not None:
+            texture_disorder = load_continuous_score_frames(
+                scene.texture_disorder_dir,
+                frame_indices,
+                label="texture disorder",
+                require_npy=True,
+            )
+            texture_disorder = F.interpolate(
+                texture_disorder,
+                size=item["opacity"].shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            item["texture_disorder"] = texture_disorder.squeeze(1).clamp(0.0, 1.0)
+            assert item["texture_disorder"].shape == item["opacity"].shape
+
+        if scene.region_missing_dir is not None:
+            region_missing = load_continuous_score_frames(
+                scene.region_missing_dir,
+                frame_indices,
+                label="missing region",
+                require_npy=True,
+            )
+            region_missing = F.interpolate(
+                region_missing,
+                size=item["opacity"].shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            item["region_missing"] = region_missing.squeeze(1).clamp(0.0, 1.0)
+            assert item["region_missing"].shape == item["opacity"].shape
 
         # Camera rays condition the target frames, so match the rendered target tensor.
         H, W = item["rgb_rendered"].shape[-2], item["rgb_rendered"].shape[-1]

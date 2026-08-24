@@ -13,8 +13,10 @@ Usage:
 """
 
 import argparse
+import hashlib
 import math
 import os
+import random
 import shutil
 from collections.abc import Sequence
 from datetime import timedelta
@@ -23,7 +25,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageDraw
 from torch.distributed import DeviceMesh
 from tqdm import tqdm
 
@@ -50,8 +52,21 @@ from model_eval.reconstructed_colmap_evalsets import (
 )
 from model_training.data.utils import NeighborSelectionMode
 from model_training.pipeline.latent_masks import (
+    build_exclusive_region_masks,
+    build_local_refinement_masks,
     build_object_roi_masks,
     build_region_mask_masks,
+    build_repair_priority_masks,
+    build_train_aligned_masks,
+    remap_repair_priority,
+)
+from model_training.pipeline.pipeline_base import mix_step_preserve_mask
+from model_training.pipeline.roi_zoom import (
+    adjust_normalized_ks,
+    crop_resize_camera_rays,
+    crop_resize_hw,
+    paste_hw,
+    tight_square_crop_from_mask,
 )
 from model_training.utils.gpu_cleanup import (
     cleanup_distributed_cuda,
@@ -102,8 +117,86 @@ def validate_evalset_args(parser: argparse.ArgumentParser, args: argparse.Namesp
         parser.error("--region_mask_feather_pixels must be non-negative")
     if not 0.0 <= args.region_mask_edit_strength <= 1.0:
         parser.error("--region_mask_edit_strength must be in [0, 1]")
-    if args.latent_preserve_mode == "region_mask" and not is_reconstructed_colmap_evalset(args.evalset):
-        parser.error("--latent_preserve_mode=region_mask currently requires --evalset reconstructed_colmap")
+    if not 0.0 <= args.local_refinement_edit_strength <= 1.0:
+        parser.error("--local_refinement_edit_strength must be in [0, 1]")
+    if not 0.0 <= args.local_refinement_preserve_threshold < 1.0:
+        parser.error("--local_refinement_preserve_threshold must be in [0, 1)")
+    if not 0.0 <= args.local_refinement_composite_strength <= 1.0:
+        parser.error("--local_refinement_composite_strength must be in [0, 1]")
+    if not 0.0 <= args.repair_priority_strength <= 1.0:
+        parser.error("--repair_priority_strength must be in [0, 1]")
+    if not 0.0 <= args.repair_priority_preserve_threshold < 1.0:
+        parser.error("--repair_priority_preserve_threshold must be in [0, 1)")
+    if not 0.0 < args.repair_priority_low_reference < args.repair_priority_missing_reference <= 1.0:
+        parser.error("repair-priority references must satisfy 0 < low < missing <= 1")
+    if not 0.0 <= args.repair_priority_latent_low_strength <= args.repair_priority_latent_missing_strength <= 1.0:
+        parser.error("latent repair-priority strengths must satisfy 0 <= low <= missing <= 1")
+    if not 0.0 <= args.repair_priority_composite_low_strength <= args.repair_priority_composite_missing_strength <= 1.0:
+        parser.error("composite repair-priority strengths must satisfy 0 <= low <= missing <= 1")
+    if args.latent_preserve_mode in {
+        "region_mask",
+        "repair_priority",
+        "local_refinement",
+        "texture_disorder_train_aligned",
+    } and not is_reconstructed_colmap_evalset(args.evalset):
+        parser.error(
+            f"--latent_preserve_mode={args.latent_preserve_mode} currently requires --evalset reconstructed_colmap"
+        )
+    if args.latent_preserve_mode == "repair_priority" and args.repair_priority_dir is None:
+        parser.error("--repair_priority_dir is required for --latent_preserve_mode=repair_priority")
+    if args.latent_preserve_mode == "texture_disorder_train_aligned":
+        if args.texture_disorder_dir is None:
+            parser.error(
+                "--texture_disorder_dir is required for --latent_preserve_mode=texture_disorder_train_aligned"
+            )
+        if args.repair_priority_dir is None:
+            parser.error(
+                "--repair_priority_dir is required for --latent_preserve_mode=texture_disorder_train_aligned "
+                "composite weights"
+            )
+        if args.region_missing_dir is None:
+            parser.error(
+                "--region_missing_dir is required for --latent_preserve_mode=texture_disorder_train_aligned"
+            )
+        if not 0.0 <= args.disorder_extra_noise_scale <= 1.0:
+            parser.error("--disorder_extra_noise_scale must be in [0, 1]")
+        if not 0.0 <= args.disorder_extra_noise_cap <= 1.0:
+            parser.error("--disorder_extra_noise_cap must be in [0, 1]")
+        if not 0.0 <= args.disorder_preserve_threshold < 1.0:
+            parser.error("--disorder_preserve_threshold must be in [0, 1)")
+        if not 0.0 <= args.disorder_solid_opacity <= 1.0:
+            parser.error("--disorder_solid_opacity must be in [0, 1]")
+        if not 0.0 <= args.disorder_support_threshold < 1.0:
+            parser.error("--disorder_support_threshold must be in [0, 1)")
+        if not 0.0 <= args.disorder_support_gate_start < args.disorder_support_gate_full <= 1.0:
+            parser.error("--disorder_support_gate_start must be < --disorder_support_gate_full, both in [0, 1]")
+        if args.disorder_gamma <= 0.0:
+            parser.error("--disorder_gamma must be positive")
+        if args.disorder_spill_cap is not None and not 0.0 <= args.disorder_spill_cap <= 1.0:
+            parser.error("--disorder_spill_cap must be in [0, 1]")
+        if not 0.0 <= args.disorder_soft_preserve <= 1.0:
+            parser.error("--disorder_soft_preserve must be in [0, 1]")
+        if not 0.0 <= args.disorder_high_precision_opacity <= 1.0:
+            parser.error("--disorder_high_precision_opacity must be in [0, 1]")
+        if args.disorder_high_core_erode < 0:
+            parser.error("--disorder_high_core_erode must be non-negative")
+        if args.disorder_transition_ring < 0:
+            parser.error("--disorder_transition_ring must be non-negative")
+        if args.roi_zoom and args.roi_zoom_context_scale < 1.0:
+            parser.error("--roi_zoom_context_scale must be at least 1")
+        if args.roi_zoom and args.roi_zoom_min_side <= 0:
+            parser.error("--roi_zoom_min_side must be positive")
+
+    if getattr(args, "roi_zoom", False) and args.latent_preserve_mode != "texture_disorder_train_aligned":
+        parser.error("--roi_zoom currently requires --latent_preserve_mode=texture_disorder_train_aligned")
+    if (
+        getattr(args, "disorder_core_preserve_schedule", ())
+        or getattr(args, "disorder_ring_preserve_schedule", ())
+    ) and args.latent_preserve_mode != "texture_disorder_train_aligned":
+        parser.error("step-preserve schedules require --latent_preserve_mode=texture_disorder_train_aligned")
+
+    if args.inference_seed < 0:
+        parser.error("--inference_seed must be non-negative")
 
     if is_dl3dv_reconstruction_evalset(args.evalset):
         required_args = ("split_path", "dl3dv_dir", "prompt_dir", "recon_results_dir")
@@ -195,6 +288,69 @@ def save_image(frame: torch.Tensor, path: Path):
     Image.fromarray(image).save(path)
 
 
+def _upsample_latent_mask(
+    latent_mask: torch.Tensor | None,
+    *,
+    frames: int,
+    height: int,
+    width: int,
+    temporal_scale: int,
+    mode: str = "bilinear",
+) -> torch.Tensor | None:
+    """Expand a causal latent mask onto the RGB frames it represents.
+
+    The first latent slice represents RGB frame 0. Every later slice is the
+    temporal union of ``temporal_scale`` consecutive masks: latent slice 1
+    represents frames 1..scale, slice 2 represents scale+1..2*scale, etc.
+    Repeating those slices preserves that causal grouping; generic trilinear
+    interpolation shifts boundaries and can overlay a frame with the preceding
+    camera views.
+    """
+    if latent_mask is None:
+        return None
+    if latent_mask.ndim != 5 or latent_mask.shape[1] != 1:
+        raise ValueError(
+            "latent_mask must have shape (B, 1, T_latent, H_latent, W_latent), "
+            f"got {tuple(latent_mask.shape)}"
+        )
+    if frames <= 0:
+        raise ValueError(f"frames must be positive, got {frames}")
+    if temporal_scale <= 0:
+        raise ValueError(f"temporal_scale must be positive, got {temporal_scale}")
+    required_latent_frames = 1 + math.ceil(max(frames - 1, 0) / temporal_scale)
+    if required_latent_frames > latent_mask.shape[2]:
+        raise ValueError(
+            f"{frames} RGB frames at temporal scale {temporal_scale} require "
+            f"{required_latent_frames} latent slices, got {latent_mask.shape[2]}"
+        )
+    if mode not in {"bilinear", "nearest"}:
+        raise ValueError(f"unsupported upsample mode: {mode}")
+    latent = latent_mask.float()[:, :, :required_latent_frames]
+    batch, channels, latent_count, latent_height, latent_width = latent.shape
+    interpolate_kwargs = {"mode": mode}
+    if mode == "bilinear":
+        interpolate_kwargs["align_corners"] = False
+    spatial = F.interpolate(
+        latent.permute(0, 2, 1, 3, 4).reshape(
+            batch * latent_count,
+            channels,
+            latent_height,
+            latent_width,
+        ),
+        size=(height, width),
+        **interpolate_kwargs,
+    ).reshape(batch, latent_count, channels, height, width).permute(0, 2, 1, 3, 4)
+    frame_to_latent = torch.zeros(frames, device=latent.device, dtype=torch.long)
+    if frames > 1:
+        frame_indices = torch.arange(1, frames, device=latent.device)
+        frame_to_latent[1:] = 1 + torch.div(
+            frame_indices - 1,
+            temporal_scale,
+            rounding_mode="floor",
+        )
+    return spatial.index_select(2, frame_to_latent).clamp(0.0, 1.0)
+
+
 def _to_list(value) -> list:
     if torch.is_tensor(value):
         return value.cpu().tolist()
@@ -252,26 +408,299 @@ def requested_output_kinds(item: dict, args: argparse.Namespace | None = None) -
     kinds = list(output_kinds(item))
     if (
         args is not None
-        and getattr(args, "latent_preserve_mode", "opacity") in {"object_roi", "region_mask"}
+        and getattr(args, "latent_preserve_mode", "opacity")
+        in {"object_roi", "region_mask", "repair_priority", "local_refinement", "texture_disorder_train_aligned"}
         and getattr(args, "composite_outside_roi", False)
     ):
         kinds.append("pred_composited")
     return tuple(kinds)
 
 
+def build_output_composite_mask(
+    args: argparse.Namespace,
+    roi: torch.Tensor | None,
+    repair_priority: torch.Tensor | None = None,
+    exact_preserve: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Return the pixel-space blend weight used for ``pred_composited``.
+
+    Object and explicit-region modes retain their historical ROI compositing.
+    Repair-priority mode instead uses the same continuous edit fraction as
+    latent initialization so priority-zero pixels inside the object remain
+    exactly equal to the rendered input in the saved output.
+    """
+    if roi is None:
+        return None
+    mode = getattr(args, "latent_preserve_mode", "opacity")
+    if mode in {"repair_priority", "texture_disorder_train_aligned"}:
+        if repair_priority is None:
+            raise ValueError("repair_priority compositing requires a per-frame priority mask")
+        strength = float(getattr(args, "repair_priority_strength", 1.0))
+        mapped = remap_repair_priority(
+            repair_priority,
+            low_reference=float(getattr(args, "repair_priority_low_reference", 0.35)),
+            low_strength=float(getattr(args, "repair_priority_composite_low_strength", 0.80)),
+            missing_reference=float(getattr(args, "repair_priority_missing_reference", 0.85)),
+            missing_strength=float(getattr(args, "repair_priority_composite_missing_strength", 1.0)),
+        )
+        mask = (roi.float() * mapped * strength).clamp(0.0, 1.0)
+    elif mode == "local_refinement":
+        strength = float(getattr(args, "local_refinement_composite_strength", 1.0))
+        mask = (roi.float() * strength).clamp(0.0, 1.0)
+    else:
+        mask = roi.float().clamp(0.0, 1.0)
+    if exact_preserve is not None:
+        if exact_preserve.shape != mask.shape:
+            raise ValueError(
+                f"exact_preserve must match composite mask, got {tuple(exact_preserve.shape)} and {tuple(mask.shape)}"
+            )
+        mask = mask * (1.0 - exact_preserve.float().clamp(0.0, 1.0))
+    return mask.clamp(0.0, 1.0)
+
+
 def requested_mask_diagnostic_kinds(args: argparse.Namespace | None) -> tuple[str, ...]:
     if (
         args is None
-        or getattr(args, "latent_preserve_mode", "opacity") not in {"object_roi", "region_mask"}
+        or getattr(args, "latent_preserve_mode", "opacity")
+        not in {"object_roi", "region_mask", "repair_priority", "local_refinement", "texture_disorder_train_aligned"}
         or not getattr(args, "save_latent_mask_diagnostics", False)
     ):
         return ()
-    kinds = ["true_opacity", "true_opacity_bands", "edit_roi", "latent_condition"]
-    if getattr(args, "latent_preserve_mode", "opacity") == "region_mask":
+    if getattr(args, "latent_preserve_mode", "opacity") == "texture_disorder_train_aligned":
+        kinds = [
+            "true_opacity",
+            "training_expected_noise",
+            "texture_disorder",
+            "input_region_missing",
+            "disorder_noise_extra",
+            "latent_noise_fraction",
+            "noise_distribution_shift",
+            "disorder_support_fraction",
+            "disorder_support_gate",
+            "effective_disorder",
+            "disorder_noise_before_gate",
+            "disorder_noise_after_gate",
+            "high_precision_spill",
+            "high_opacity_high_precision_spill",
+            "latent_editable_support",
+            "high_precision_fraction",
+            "low_precision_fraction",
+            "missing_fraction",
+            "low_precision_purity",
+            "high_precision_dominance",
+            "spill_cap_map",
+            "extra_noise_before_spill_gate",
+            "extra_noise_after_spill_gate",
+            "suppressed_spill",
+            "latent_cell_class",
+            "region_missing",
+            "region_low",
+            "region_high_core",
+            "region_transition",
+        ]
+        if getattr(args, "hard_preserve_background", True):
+            kinds.append("hard_preserve")
+        if (
+            getattr(args, "hard_preserve_background", True)
+            or getattr(args, "disorder_gate_hard_preserve", False)
+            or float(getattr(args, "disorder_soft_preserve", 0.0)) > 0.0
+        ):
+            kinds.append("latent_hard_preserve_actual")
+        kinds.extend(["composite_roi", "shared_latent_cell_spill"])
+        return tuple(kinds)
+    kinds = [
+        "true_opacity",
+        "true_opacity_bands",
+        "edit_roi",
+        "latent_condition",
+        "latent_edit_roi",
+        "latent_condition_actual",
+        "latent_noise_fraction",
+    ]
+    if getattr(args, "hard_preserve_background", True):
+        kinds.append("latent_hard_preserve_actual")
+    if getattr(args, "latent_preserve_mode", "opacity") in {"repair_priority", "local_refinement"}:
+        kinds.append("composite_roi")
+    if getattr(args, "latent_preserve_mode", "opacity") in {"region_mask", "local_refinement"}:
         kinds.append("input_edit_mask")
+    if getattr(args, "latent_preserve_mode", "opacity") == "repair_priority":
+        kinds.append("input_repair_priority")
     if getattr(args, "hard_preserve_background", True):
         kinds.append("hard_preserve")
     return tuple(kinds)
+
+
+def _masked_mean(values: torch.Tensor, mask: torch.Tensor) -> float:
+    selected = values[mask]
+    if selected.numel() == 0:
+        return float("nan")
+    return float(selected.mean())
+
+
+def _masked_quantile(values: torch.Tensor, mask: torch.Tensor, q: float) -> float:
+    selected = values[mask]
+    if selected.numel() == 0:
+        return float("nan")
+    return float(torch.quantile(selected.float(), q))
+
+
+def _to_cpu_float(values: torch.Tensor) -> torch.Tensor:
+    return values.detach().float().cpu()
+
+
+LATENT_CELL_CLASS_COLORS = (
+    (0.0, 0.0, 0.0),  # background
+    (0.45, 0.45, 0.45),  # missing
+    (0.980, 0.800, 0.082),  # mixed
+    (0.145, 0.388, 0.922),  # high-precision core
+    (0.937, 0.267, 0.267),  # low-precision core
+)
+
+
+def colorize_latent_cell_class(cell_class: torch.Tensor) -> torch.Tensor:
+    """Map discrete latent-cell labels to an RGB diagnostic."""
+    if cell_class.ndim != 2:
+        raise ValueError(f"cell_class must have shape H x W, got {tuple(cell_class.shape)}")
+    labels = cell_class.detach().float().round().clamp(0, 4).long()
+    colors = torch.tensor(LATENT_CELL_CLASS_COLORS, device=labels.device, dtype=torch.float32)
+    return colors[labels].permute(2, 0, 1)
+
+
+def save_latent_cell_class_legend(path: Path) -> None:
+    labels = ("background", "missing", "mixed", "high core", "low core")
+    colors_u8 = [tuple(round(255 * channel) for channel in color) for color in LATENT_CELL_CLASS_COLORS]
+    width, height = 900, 72
+    segment_width = width // len(labels)
+    legend = Image.new("RGB", (width, height), (20, 20, 20))
+    draw = ImageDraw.Draw(legend)
+    for index, (label, color) in enumerate(zip(labels, colors_u8)):
+        left = index * segment_width
+        right = width if index == len(labels) - 1 else (index + 1) * segment_width
+        draw.rectangle((left, 0, right - 1, 43), fill=color)
+        text_bbox = draw.textbbox((0, 0), label)
+        text_width = text_bbox[2] - text_bbox[0]
+        draw.text(
+            (left + max(2, (right - left - text_width) // 2), 51),
+            label,
+            fill=(235, 235, 235),
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legend.save(path)
+
+
+def inference_item_seed(base_seed: int, scene_id: str) -> int:
+    digest = hashlib.sha256(f"{int(base_seed)}\0{scene_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little") % (2**31)
+
+
+def set_inference_seed(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def build_shared_latent_cell_spill(
+    opacity: torch.Tensor,
+    disorder: torch.Tensor,
+    low_precision_cells: torch.Tensor,
+    roi: torch.Tensor | None,
+    *,
+    solid_opacity: float,
+    preserve_threshold: float,
+) -> torch.Tensor:
+    """Mark high-precision pixels that share a VAE cell with low-precision pixels."""
+    opacity_cpu = _to_cpu_float(opacity)
+    disorder_cpu = _to_cpu_float(disorder)
+    cells_cpu = _to_cpu_float(low_precision_cells)
+    high_precision = (opacity_cpu >= float(solid_opacity)) & (disorder_cpu <= float(preserve_threshold))
+    if roi is not None:
+        high_precision = high_precision & (_to_cpu_float(roi) > 0)
+    return (high_precision & (cells_cpu > 0)).float()
+
+
+def build_high_precision_spill(
+    opacity: torch.Tensor,
+    disorder: torch.Tensor,
+    noise_shift: torch.Tensor,
+    roi: torch.Tensor | None,
+    hard_preserve: torch.Tensor | None,
+    *,
+    solid_opacity: float,
+    preserve_threshold: float,
+) -> torch.Tensor:
+    """Return the post-gate extra-noise magnitude on high-precision pixels."""
+    opacity_cpu = _to_cpu_float(opacity)
+    disorder_cpu = _to_cpu_float(disorder)
+    shift_cpu = _to_cpu_float(noise_shift).clamp(0.0, 1.0)
+    high_precision = (opacity_cpu >= float(solid_opacity)) & (disorder_cpu <= float(preserve_threshold))
+    if roi is not None:
+        high_precision = high_precision & (_to_cpu_float(roi) > 0)
+    editable = torch.ones_like(shift_cpu) if hard_preserve is None else (1.0 - _to_cpu_float(hard_preserve)).clamp(0.0, 1.0)
+    return high_precision.float() * shift_cpu * editable
+
+
+def log_train_aligned_noise_stats(
+    *,
+    opacity: torch.Tensor,
+    disorder: torch.Tensor,
+    actual_noise: torch.Tensor,
+    train_noise: torch.Tensor,
+    shift: torch.Tensor,
+    roi: torch.Tensor | None,
+    solid_opacity: float,
+    preserve_threshold: float,
+    suppressed_spill: torch.Tensor | None = None,
+    high_precision_spill: torch.Tensor | None = None,
+    high_opacity_high_precision_spill: torch.Tensor | None = None,
+    region_missing: torch.Tensor | None = None,
+) -> None:
+    """Print train-aligned noise-distribution stats on valid RGB frames."""
+    opacity = _to_cpu_float(opacity)
+    disorder = _to_cpu_float(disorder)
+    actual_noise = _to_cpu_float(actual_noise)
+    train_noise = _to_cpu_float(train_noise)
+    shift = _to_cpu_float(shift)
+    roi = None if roi is None else _to_cpu_float(roi)
+    work_mask = torch.ones_like(opacity, dtype=torch.bool) if roi is None else roi > 0
+    solid = work_mask & (opacity >= float(solid_opacity))
+    high_precision = solid & (disorder <= float(preserve_threshold))
+    low_precision = solid & (disorder > float(preserve_threshold))
+    missing = (
+        work_mask & (_to_cpu_float(region_missing) > 0.02)
+        if region_missing is not None
+        else work_mask & (opacity < float(solid_opacity))
+    )
+    shift_max = float(shift[work_mask].max()) if bool(work_mask.any()) else float("nan")
+    opacity_high = work_mask & (opacity >= 0.8) & (opacity <= 1.0)
+    print(
+        "Train-aligned noise stats: "
+        f"solid_train_noise_mean={_masked_mean(train_noise, solid):.4f}, "
+        f"solid_actual_noise_mean={_masked_mean(actual_noise, solid):.4f}, "
+        f"solid_noise_ge_0.25_fraction={_masked_mean((actual_noise >= 0.25).float(), solid):.4f}, "
+        f"high_precision_noise_mean={_masked_mean(actual_noise, high_precision):.4f}, "
+        f"high_precision_noise_p90={_masked_quantile(actual_noise, high_precision, 0.90):.4f}, "
+        f"low_precision_noise_mean={_masked_mean(actual_noise, low_precision):.4f}, "
+        f"missing_noise_mean={_masked_mean(actual_noise, missing):.4f}, "
+        f"missing_noise_p90={_masked_quantile(actual_noise, missing, 0.90):.4f}, "
+        f"opacity_0.8_1.0_noise_mean={_masked_mean(actual_noise, opacity_high):.4f}, "
+        f"noise_shift_p50={_masked_quantile(shift, work_mask, 0.50):.4f}, "
+        f"noise_shift_p90={_masked_quantile(shift, work_mask, 0.90):.4f}, "
+        f"noise_shift_max={shift_max:.4f}"
+    )
+    extra = ""
+    if high_precision_spill is not None:
+        extra += f", high_precision_spill_mean={_masked_mean(_to_cpu_float(high_precision_spill), high_precision):.5f}"
+    if high_opacity_high_precision_spill is not None:
+        opacity_high_precision = high_precision & (opacity >= 0.8)
+        extra += (
+            ", high_opacity_high_precision_spill_mean="
+            f"{_masked_mean(_to_cpu_float(high_opacity_high_precision_spill), opacity_high_precision):.5f}"
+        )
+    if suppressed_spill is not None:
+        extra += f", suppressed_spill_mean={_masked_mean(_to_cpu_float(suppressed_spill), work_mask):.5f}"
+    if extra:
+        print("Train-aligned purity stats" + extra)
 
 
 def output_frames_complete(
@@ -566,6 +995,7 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     scene_id = item["scene_id"]
     split = item.get("split")
     has_gt = "rgb_gt" in item
+    set_inference_seed(inference_item_seed(int(args.inference_seed), str(scene_id)))
 
     if split is not None:
         scene_dir = output_dir / scene_id / str(split)
@@ -609,23 +1039,120 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         opacity = pad_temporal(opacity, pad_frames, dim=1)
 
     input_edit_mask = None
-    if args.latent_preserve_mode == "region_mask":
+    if args.latent_preserve_mode in {"region_mask", "local_refinement"}:
         if "edit_mask" not in item:
-            raise ValueError("region_mask mode requires a per-frame edit_mask from the dataset")
+            raise ValueError(f"{args.latent_preserve_mode} mode requires a per-frame edit_mask from the dataset")
         input_edit_mask = item["edit_mask"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
         if pad_frames > 0:
             input_edit_mask = pad_temporal(input_edit_mask, pad_frames, dim=1)
+
+    input_repair_priority = None
+    if args.latent_preserve_mode in {"repair_priority", "texture_disorder_train_aligned"}:
+        if "repair_priority" not in item:
+            raise ValueError(f"{args.latent_preserve_mode} mode requires per-frame repair_priority from the dataset")
+        input_repair_priority = item["repair_priority"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        if pad_frames > 0:
+            input_repair_priority = pad_temporal(input_repair_priority, pad_frames, dim=1)
+
+    input_texture_disorder = None
+    input_region_missing = None
+    if args.latent_preserve_mode == "texture_disorder_train_aligned":
+        if "texture_disorder" not in item:
+            raise ValueError(
+                "texture_disorder_train_aligned mode requires per-frame texture_disorder from the dataset"
+            )
+        if "region_missing" not in item:
+            raise ValueError(
+                "texture_disorder_train_aligned mode requires per-frame region_missing from the dataset"
+            )
+        input_texture_disorder = item["texture_disorder"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        input_region_missing = item["region_missing"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        if pad_frames > 0:
+            input_texture_disorder = pad_temporal(input_texture_disorder, pad_frames, dim=1)
+            input_region_missing = pad_temporal(input_region_missing, pad_frames, dim=1)
+
+    roi_zoom_crop = None
+    canvas_rgb = rgb_rendered[:, :original_num_frames]
+    canvas_opacity = opacity[:, :original_num_frames]
+    canvas_repair_priority = (
+        input_repair_priority[:, :original_num_frames] if input_repair_priority is not None else None
+    )
+    canvas_texture_disorder = (
+        input_texture_disorder[:, :original_num_frames] if input_texture_disorder is not None else None
+    )
+    canvas_region_missing = (
+        input_region_missing[:, :original_num_frames] if input_region_missing is not None else None
+    )
+    if getattr(args, "roi_zoom", False):
+        zoom_h, zoom_w = int(rgb_rendered.shape[-2]), int(rgb_rendered.shape[-1])
+        roi_zoom_crop = tight_square_crop_from_mask(
+            opacity[0, :original_num_frames],
+            threshold=args.latent_roi_alpha_threshold,
+            context_scale=args.roi_zoom_context_scale,
+            min_side=args.roi_zoom_min_side,
+        )
+        if roi_zoom_crop is not None:
+            canvas_rgb = canvas_rgb.clone()
+            canvas_opacity = canvas_opacity.clone()
+            if canvas_repair_priority is not None:
+                canvas_repair_priority = canvas_repair_priority.clone()
+            if canvas_texture_disorder is not None:
+                canvas_texture_disorder = canvas_texture_disorder.clone()
+            if canvas_region_missing is not None:
+                canvas_region_missing = canvas_region_missing.clone()
+            rgb_rendered = crop_resize_hw(rgb_rendered, roi_zoom_crop, zoom_h, zoom_w, mode="bicubic")
+            opacity = crop_resize_hw(opacity, roi_zoom_crop, zoom_h, zoom_w, mode="bilinear")
+            if input_edit_mask is not None:
+                input_edit_mask = crop_resize_hw(input_edit_mask, roi_zoom_crop, zoom_h, zoom_w, mode="bilinear")
+            if input_repair_priority is not None:
+                input_repair_priority = crop_resize_hw(
+                    input_repair_priority, roi_zoom_crop, zoom_h, zoom_w, mode="bilinear"
+                )
+            if input_texture_disorder is not None:
+                input_texture_disorder = crop_resize_hw(
+                    input_texture_disorder, roi_zoom_crop, zoom_h, zoom_w, mode="bilinear"
+                )
+            if input_region_missing is not None:
+                input_region_missing = crop_resize_hw(
+                    input_region_missing, roi_zoom_crop, zoom_h, zoom_w, mode="bilinear"
+                )
+            if rank == 0:
+                print(
+                    "ROI zoom crop: "
+                    f"{roi_zoom_crop.as_list()} side={roi_zoom_crop.width} "
+                    f"scale={zoom_w / roi_zoom_crop.width:.2f}"
+                )
 
     # Keep true rendered opacity separate from the region in which the model
     # is allowed to synthesize. The Transformer still receives ``opacity``;
     # the extra masks only control latent initialization and background clamps.
     edit_roi = latent_condition_mask = hard_preserve_mask = None
+    latent_condition_actual = latent_hard_preserve_actual = None
     if args.latent_preserve_mode == "object_roi":
         masks = build_object_roi_masks(
             opacity,
             alpha_threshold=args.latent_roi_alpha_threshold,
             dilate_pixels=args.latent_roi_dilate_pixels,
             feather_pixels=args.latent_roi_feather_pixels,
+        )
+        edit_roi = masks.roi
+        latent_condition_mask = masks.latent_condition_mask
+        if args.hard_preserve_background:
+            hard_preserve_mask = masks.hard_preserve_mask
+    elif args.latent_preserve_mode == "repair_priority":
+        assert input_repair_priority is not None
+        masks = build_repair_priority_masks(
+            opacity,
+            input_repair_priority,
+            alpha_threshold=args.latent_roi_alpha_threshold,
+            dilate_pixels=args.latent_roi_dilate_pixels,
+            feather_pixels=args.latent_roi_feather_pixels,
+            edit_strength=args.repair_priority_strength,
+            preserve_threshold=args.repair_priority_preserve_threshold,
+            low_reference=args.repair_priority_low_reference,
+            latent_low_strength=args.repair_priority_latent_low_strength,
+            missing_reference=args.repair_priority_missing_reference,
+            latent_missing_strength=args.repair_priority_latent_missing_strength,
         )
         edit_roi = masks.roi
         latent_condition_mask = masks.latent_condition_mask
@@ -644,6 +1171,156 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         latent_condition_mask = masks.latent_condition_mask
         if args.hard_preserve_background:
             hard_preserve_mask = masks.hard_preserve_mask
+    elif args.latent_preserve_mode == "local_refinement":
+        assert input_edit_mask is not None
+        masks = build_local_refinement_masks(
+            input_edit_mask,
+            edit_strength=args.local_refinement_edit_strength,
+            preserve_threshold=args.local_refinement_preserve_threshold,
+        )
+        edit_roi = masks.roi
+        latent_condition_mask = masks.latent_condition_mask
+        if args.hard_preserve_background:
+            hard_preserve_mask = masks.hard_preserve_mask
+    elif args.latent_preserve_mode == "texture_disorder_train_aligned":
+        assert input_texture_disorder is not None
+        masks = build_train_aligned_masks(
+            opacity,
+            input_texture_disorder,
+            alpha_threshold=args.latent_roi_alpha_threshold,
+            dilate_pixels=args.latent_roi_dilate_pixels,
+            feather_pixels=args.latent_roi_feather_pixels,
+            preserve_threshold=args.disorder_preserve_threshold,
+            solid_opacity=args.disorder_solid_opacity,
+        )
+        edit_roi = masks.roi
+        if args.hard_preserve_background:
+            hard_preserve_mask = masks.hard_preserve_mask
+
+    exclusive_regions = None
+    if args.latent_preserve_mode == "texture_disorder_train_aligned":
+        assert input_texture_disorder is not None
+        exclusive_regions = build_exclusive_region_masks(
+            opacity,
+            input_texture_disorder,
+            edit_roi if edit_roi is not None else torch.ones_like(opacity),
+            missing_score=input_region_missing,
+            solid_opacity=args.disorder_solid_opacity,
+            high_precision_opacity=args.disorder_high_precision_opacity,
+            preserve_threshold=args.disorder_preserve_threshold,
+            support_threshold=args.disorder_support_threshold,
+            high_core_erode=args.disorder_high_core_erode,
+            transition_ring=args.disorder_transition_ring,
+        )
+        if args.disorder_core_preserve_schedule and args.hard_preserve_background and edit_roi is not None:
+            hard_preserve_mask = (1.0 - edit_roi.float()).to(dtype=opacity.dtype)
+
+    # Keep pixel transition bands from injecting noise where the corresponding
+    # hard-preserve mask is active. The condition and hard masks then describe
+    # one consistent latent edit support.
+    if latent_condition_mask is not None and hard_preserve_mask is not None:
+        latent_condition_mask = torch.maximum(latent_condition_mask, hard_preserve_mask)
+
+    # Materialize the exact latent-grid masks used by prepare_latents() and
+    # apply_hard_preserve(). These are diagnostics, not model inputs: the
+    # transformer continues to receive the original rendered opacity below.
+    train_aligned_actual = None
+    if args.latent_preserve_mode == "texture_disorder_train_aligned":
+        assert input_texture_disorder is not None
+        train_aligned_actual = pipe.build_train_aligned_condition_mask(
+            opacity,
+            input_texture_disorder,
+            extra_noise_scale=args.disorder_extra_noise_scale,
+            extra_noise_cap=args.disorder_extra_noise_cap,
+            is_first_chunk=True,
+            roi=edit_roi,
+            support_threshold=args.disorder_support_threshold,
+            support_gate_start=args.disorder_support_gate_start,
+            support_gate_full=args.disorder_support_gate_full,
+            disorder_gamma=args.disorder_gamma,
+            solid_opacity=args.disorder_solid_opacity,
+            high_precision_opacity=args.disorder_high_precision_opacity,
+            high_precision_disorder=args.disorder_preserve_threshold,
+            spill_cap=args.disorder_spill_cap,
+            missing_score=input_region_missing,
+        )
+        latent_condition_actual = train_aligned_actual.condition_mask
+    elif latent_condition_mask is not None:
+        latent_condition_actual = pipe._pixel_condition_to_latent(
+            latent_condition_mask,
+            True,
+        )
+    if args.latent_preserve_mode == "texture_disorder_train_aligned" and (
+        args.disorder_gate_hard_preserve
+        or float(args.disorder_soft_preserve) > 0.0
+        or hard_preserve_mask is not None
+    ):
+        latent_hard_preserve_actual = pipe.prepare_hard_preserve_mask(
+            hard_preserve_mask,
+            True,
+            opacity=opacity,
+            texture_disorder=input_texture_disorder,
+            train_aligned_roi=edit_roi,
+            train_aligned_extra_noise_scale=args.disorder_extra_noise_scale,
+            train_aligned_extra_noise_cap=args.disorder_extra_noise_cap,
+            train_aligned_support_threshold=args.disorder_support_threshold,
+            train_aligned_support_gate_start=args.disorder_support_gate_start,
+            train_aligned_support_gate_full=args.disorder_support_gate_full,
+            train_aligned_disorder_gamma=args.disorder_gamma,
+            train_aligned_solid_opacity=args.disorder_solid_opacity,
+            train_aligned_gate_hard_preserve=args.disorder_gate_hard_preserve,
+            train_aligned_spill_cap=args.disorder_spill_cap,
+            train_aligned_soft_preserve=args.disorder_soft_preserve,
+            train_aligned_high_precision_opacity=args.disorder_high_precision_opacity,
+            region_missing=input_region_missing,
+        )
+    elif hard_preserve_mask is not None:
+        latent_hard_preserve_actual = pipe.prepare_hard_preserve_mask(
+            hard_preserve_mask,
+            True,
+        )
+    if exclusive_regions is not None and (
+        args.disorder_core_preserve_schedule or args.disorder_ring_preserve_schedule
+    ):
+        last_step = max(
+            len(args.disorder_core_preserve_schedule),
+            len(args.disorder_ring_preserve_schedule),
+            1,
+        ) - 1
+        latent_hard_preserve_actual = mix_step_preserve_mask(
+            latent_hard_preserve_actual,
+            pipe.pixel_preserve_to_latent(exclusive_regions.high_core, True),
+            pipe.pixel_preserve_to_latent(exclusive_regions.transition, True),
+            last_step,
+            args.disorder_core_preserve_schedule,
+            args.disorder_ring_preserve_schedule,
+        )
+    if rank == 0 and latent_condition_actual is not None:
+        diagnostic_latent_frames = 1 + math.ceil(
+            max(original_num_frames - 1, 0) / vae_temporal_scale
+        )
+        latent_noise_fraction = 1.0 - latent_condition_actual[:, :, :diagnostic_latent_frames]
+        latent_hard_preserve_for_stats = (
+            latent_hard_preserve_actual[:, :, :diagnostic_latent_frames]
+            if latent_hard_preserve_actual is not None
+            else None
+        )
+        noise_active = latent_noise_fraction > 1e-4
+        hard_editable = (
+            latent_hard_preserve_for_stats < 0.99
+            if latent_hard_preserve_for_stats is not None
+            else torch.ones_like(noise_active, dtype=torch.bool)
+        )
+        print(
+            "Latent mask diagnostics: "
+            f"shape={tuple(latent_noise_fraction.shape)}, "
+            f"noise>1e-4={int(noise_active.sum())}, "
+            f"noise>=1%={int((latent_noise_fraction >= 0.01).sum())}, "
+            f"noise>=5%={int((latent_noise_fraction >= 0.05).sum())}, "
+            f"hard_editable={int(hard_editable.sum())}, "
+            f"editable_without_noise={int((hard_editable & ~noise_active).sum())}, "
+            f"noise_outside_hard_edit={int((noise_active & ~hard_editable).sum())}"
+        )
 
     camera_rays = item["camera_rays"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
     latent_pad_frames = target_latent_num_frames - camera_rays.shape[1]
@@ -657,6 +1334,11 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     Ks = item["Ks"].unsqueeze(0).to(device)
     if latent_pad_frames > 0:
         Ks = pad_temporal(Ks, latent_pad_frames, dim=1)
+
+    if roi_zoom_crop is not None:
+        zoom_h, zoom_w = int(rgb_rendered.shape[-2]), int(rgb_rendered.shape[-1])
+        camera_rays = crop_resize_camera_rays(camera_rays, roi_zoom_crop, zoom_h, zoom_w)
+        Ks = adjust_normalized_ks(Ks, roi_zoom_crop, zoom_h, zoom_w)
 
     neighbor_w2cs = item["neighbor_w2cs"].unsqueeze(0).to(device)
     neighbor_Ks = item["neighbor_Ks"].unsqueeze(0).to(device)
@@ -677,13 +1359,35 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         "show_progress": rank == 0,
         "max_neighbors_per_encode": args.max_neighbors_per_encode,
     }
+    if args.latent_preserve_mode == "texture_disorder_train_aligned":
+        kwargs["texture_disorder"] = input_texture_disorder
+        kwargs["region_missing"] = input_region_missing
+        kwargs["train_aligned_roi"] = edit_roi
+        kwargs["train_aligned_extra_noise_scale"] = args.disorder_extra_noise_scale
+        kwargs["train_aligned_extra_noise_cap"] = args.disorder_extra_noise_cap
+        kwargs["train_aligned_support_threshold"] = args.disorder_support_threshold
+        kwargs["train_aligned_support_gate_start"] = args.disorder_support_gate_start
+        kwargs["train_aligned_support_gate_full"] = args.disorder_support_gate_full
+        kwargs["train_aligned_disorder_gamma"] = args.disorder_gamma
+        kwargs["train_aligned_solid_opacity"] = args.disorder_solid_opacity
+        kwargs["train_aligned_gate_hard_preserve"] = args.disorder_gate_hard_preserve
+        kwargs["train_aligned_spill_cap"] = args.disorder_spill_cap
+        kwargs["train_aligned_soft_preserve"] = args.disorder_soft_preserve
+        kwargs["train_aligned_high_precision_opacity"] = args.disorder_high_precision_opacity
+        if exclusive_regions is not None and args.disorder_core_preserve_schedule:
+            kwargs["step_preserve_core"] = exclusive_regions.high_core
+            kwargs["step_preserve_core_schedule"] = args.disorder_core_preserve_schedule
+        if exclusive_regions is not None and args.disorder_ring_preserve_schedule:
+            kwargs["step_preserve_ring"] = exclusive_regions.transition
+            kwargs["step_preserve_ring_schedule"] = args.disorder_ring_preserve_schedule
 
     if args.inference_pipeline == "kv_cache":
         latents = pipe.denoise_to_latents(**kwargs)
         if not save_outputs:
             pipe.clear_inference_caches()
             del latents, rgb_gt, rgb_rendered, rgb_neighbors, rgb_neighbors_cpu, encoded_prompt
-            del opacity, input_edit_mask, edit_roi, latent_condition_mask, hard_preserve_mask
+            del opacity, input_edit_mask, input_repair_priority, input_texture_disorder, input_region_missing
+            del edit_roi, latent_condition_mask, hard_preserve_mask
             del camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
             return
         out = pipe.decode_latents_to_video(latents)
@@ -693,13 +1397,16 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
 
     if not save_outputs:
         del out, rgb_gt, rgb_rendered, rgb_neighbors, rgb_neighbors_cpu, encoded_prompt
-        del opacity, input_edit_mask, edit_roi, latent_condition_mask, hard_preserve_mask
+        del opacity, input_edit_mask, input_repair_priority, input_texture_disorder, input_region_missing
+        del edit_roi, latent_condition_mask, hard_preserve_mask
         del camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
         return
 
     out = out[:, :original_num_frames].cpu()
     rgb_gt_out = rgb_gt[:, :original_num_frames].float() if rgb_gt is not None else None
-    rgb_rendered_out = rgb_rendered[:, :original_num_frames].cpu()
+    rgb_rendered_out = canvas_rgb.cpu()
+    if roi_zoom_crop is not None:
+        out = paste_hw(rgb_rendered_out, out, roi_zoom_crop, mode="bicubic")
 
     valid_mask_list, output_indices_list, frame_indices = _eval_frame_metadata(item)
     assert (
@@ -710,16 +1417,96 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
     pred_all = out[0, valid_mask].float().clamp(0, 1)
     gt_all = rgb_gt_out[0, valid_mask].float().clamp(0, 1) if rgb_gt_out is not None else None
     rendered_all = rgb_rendered_out[0, valid_mask].float().clamp(0, 1)
-    opacity_all = opacity[:, :original_num_frames].cpu()[0, valid_mask].float()
+    opacity_all = canvas_opacity.cpu()[0, valid_mask].float()
     input_edit_mask_all = (
         input_edit_mask[:, :original_num_frames].cpu()[0, valid_mask].float()
         if input_edit_mask is not None
         else None
     )
-    roi_all = edit_roi[:, :original_num_frames].cpu()[0, valid_mask].float() if edit_roi is not None else None
+    input_repair_priority_all = (
+        canvas_repair_priority.cpu()[0, valid_mask].float() if canvas_repair_priority is not None else None
+    )
+    input_texture_disorder_all = (
+        canvas_texture_disorder.cpu()[0, valid_mask].float() if canvas_texture_disorder is not None else None
+    )
+    input_region_missing_all = (
+        canvas_region_missing.cpu()[0, valid_mask].float() if canvas_region_missing is not None else None
+    )
+    output_regions = None
+    if args.latent_preserve_mode == "texture_disorder_train_aligned":
+        assert canvas_texture_disorder is not None
+        canvas_masks = build_train_aligned_masks(
+            canvas_opacity.cpu(),
+            canvas_texture_disorder.cpu(),
+            alpha_threshold=args.latent_roi_alpha_threshold,
+            dilate_pixels=args.latent_roi_dilate_pixels,
+            feather_pixels=args.latent_roi_feather_pixels,
+            preserve_threshold=args.disorder_preserve_threshold,
+            solid_opacity=args.disorder_solid_opacity,
+        )
+        roi_all = canvas_masks.roi[0, valid_mask].float()
+        output_regions = build_exclusive_region_masks(
+            canvas_opacity.cpu(),
+            canvas_texture_disorder.cpu(),
+            canvas_masks.roi,
+            missing_score=None if canvas_region_missing is None else canvas_region_missing.cpu(),
+            solid_opacity=args.disorder_solid_opacity,
+            high_precision_opacity=args.disorder_high_precision_opacity,
+            preserve_threshold=args.disorder_preserve_threshold,
+            support_threshold=args.disorder_support_threshold,
+            high_core_erode=args.disorder_high_core_erode,
+            transition_ring=args.disorder_transition_ring,
+        )
+    else:
+        roi_all = edit_roi[:, :original_num_frames].cpu()[0, valid_mask].float() if edit_roi is not None else None
+    composite_roi_all = build_output_composite_mask(
+        args,
+        roi_all,
+        input_repair_priority_all,
+        exact_preserve=(
+            None if output_regions is None else output_regions.high_core[0, valid_mask].float()
+        ),
+    )
     latent_condition_all = (
         latent_condition_mask[:, :original_num_frames].cpu()[0, valid_mask].float()
         if latent_condition_mask is not None
+        else None
+    )
+
+    def _unzoom_valid(values, *, mode="bilinear"):
+        if values is None or roi_zoom_crop is None:
+            return values
+        canvas = torch.zeros(
+            values.shape[0],
+            int(rgb_rendered_out.shape[-2]),
+            int(rgb_rendered_out.shape[-1]),
+            dtype=values.dtype,
+            device=values.device,
+        )
+        return paste_hw(canvas, values, roi_zoom_crop, mode=mode)
+
+    latent_condition_actual_full = _upsample_latent_mask(
+        latent_condition_actual,
+        frames=original_num_frames,
+        height=int(rgb_rendered_out.shape[-2]),
+        width=int(rgb_rendered_out.shape[-1]),
+        temporal_scale=vae_temporal_scale,
+    )
+    latent_noise_fraction_actual_all = (
+        (1.0 - latent_condition_actual_full[:, 0, :original_num_frames])[0, valid_mask].float()
+        if latent_condition_actual_full is not None
+        else None
+    )
+    latent_hard_preserve_actual_full = _upsample_latent_mask(
+        latent_hard_preserve_actual,
+        frames=original_num_frames,
+        height=int(rgb_rendered_out.shape[-2]),
+        width=int(rgb_rendered_out.shape[-1]),
+        temporal_scale=vae_temporal_scale,
+    )
+    latent_hard_preserve_actual_all = (
+        latent_hard_preserve_actual_full[:, 0, :original_num_frames][0, valid_mask].float()
+        if latent_hard_preserve_actual_full is not None
         else None
     )
     hard_preserve_all = (
@@ -727,6 +1514,116 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         if hard_preserve_mask is not None
         else None
     )
+    latent_condition_all = _unzoom_valid(latent_condition_all)
+    latent_noise_fraction_actual_all = _unzoom_valid(latent_noise_fraction_actual_all)
+    latent_hard_preserve_actual_all = _unzoom_valid(latent_hard_preserve_actual_all)
+    hard_preserve_all = _unzoom_valid(hard_preserve_all)
+    if input_edit_mask_all is not None:
+        input_edit_mask_all = _unzoom_valid(input_edit_mask_all)
+    training_expected_noise_all = None
+    disorder_noise_extra_all = None
+    noise_distribution_shift_all = None
+    high_precision_spill_all = None
+    high_opacity_high_precision_spill_all = None
+    shared_latent_cell_spill_all = None
+    disorder_support_fraction_all = None
+    disorder_support_gate_all = None
+    effective_disorder_all = None
+    disorder_noise_before_gate_all = None
+    disorder_noise_after_gate_all = None
+    latent_editable_support_all = None
+    high_precision_fraction_all = None
+    low_precision_fraction_all = None
+    missing_fraction_all = None
+    low_precision_purity_all = None
+    high_precision_dominance_all = None
+    spill_cap_map_all = None
+    extra_noise_before_spill_gate_all = None
+    extra_noise_after_spill_gate_all = None
+    suppressed_spill_all = None
+    latent_cell_class_all = None
+    if train_aligned_actual is not None:
+        aligned_upsample = dict(
+            frames=original_num_frames,
+            height=int(rgb_rendered_out.shape[-2]),
+            width=int(rgb_rendered_out.shape[-1]),
+            temporal_scale=vae_temporal_scale,
+        )
+
+        def _valid_latent_map(latent_map, *, mode="bilinear"):
+            full = _upsample_latent_mask(latent_map, mode=mode, **aligned_upsample)
+            assert full is not None
+            return _unzoom_valid(
+                full[:, 0, :original_num_frames].cpu()[0, valid_mask].float(),
+                mode=mode,
+            )
+
+        training_expected_noise_all = _valid_latent_map(train_aligned_actual.training_expected_noise)
+        disorder_noise_extra_all = _valid_latent_map(train_aligned_actual.disorder_noise_extra)
+        noise_distribution_shift_all = _valid_latent_map(train_aligned_actual.noise_distribution_shift)
+        latent_noise_fraction_actual_all = _valid_latent_map(train_aligned_actual.latent_noise_fraction)
+        disorder_support_fraction_all = _valid_latent_map(train_aligned_actual.disorder_support_fraction)
+        disorder_support_gate_all = _valid_latent_map(train_aligned_actual.disorder_support_gate)
+        effective_disorder_all = _valid_latent_map(train_aligned_actual.effective_disorder)
+        disorder_noise_before_gate_all = _valid_latent_map(train_aligned_actual.disorder_noise_before_gate)
+        disorder_noise_after_gate_all = _valid_latent_map(train_aligned_actual.disorder_noise_after_gate)
+        latent_editable_support_all = _valid_latent_map(train_aligned_actual.latent_editable_support)
+        high_precision_fraction_all = _valid_latent_map(train_aligned_actual.high_precision_fraction)
+        low_precision_fraction_all = _valid_latent_map(train_aligned_actual.low_precision_fraction)
+        missing_fraction_all = _valid_latent_map(train_aligned_actual.missing_fraction)
+        low_precision_purity_all = _valid_latent_map(train_aligned_actual.low_precision_purity)
+        high_precision_dominance_all = _valid_latent_map(train_aligned_actual.high_precision_dominance)
+        spill_cap_map_all = _valid_latent_map(train_aligned_actual.spill_cap_map)
+        extra_noise_before_spill_gate_all = _valid_latent_map(train_aligned_actual.extra_noise_before_spill_gate)
+        extra_noise_after_spill_gate_all = _valid_latent_map(train_aligned_actual.extra_noise_after_spill_gate)
+        suppressed_spill_all = _valid_latent_map(train_aligned_actual.suppressed_spill)
+        latent_cell_class_all = _valid_latent_map(train_aligned_actual.latent_cell_class, mode="nearest")
+        low_precision_support = (input_texture_disorder > float(args.disorder_support_threshold)).float()
+        if edit_roi is not None:
+            low_precision_support = low_precision_support * edit_roi.float()
+        low_precision_cells = pipe._pixel_mask_to_latent(low_precision_support, True, reduction="max")
+        low_precision_cells_all = _valid_latent_map(low_precision_cells, mode="nearest")
+        shared_latent_cell_spill_all = build_shared_latent_cell_spill(
+            opacity_all,
+            input_texture_disorder_all,
+            low_precision_cells_all,
+            roi_all,
+            solid_opacity=float(args.disorder_solid_opacity),
+            preserve_threshold=float(args.disorder_preserve_threshold),
+        )
+        high_precision_spill_all = build_high_precision_spill(
+            opacity_all,
+            input_texture_disorder_all,
+            noise_distribution_shift_all,
+            roi_all,
+            latent_hard_preserve_actual_all,
+            solid_opacity=float(args.disorder_solid_opacity),
+            preserve_threshold=float(args.disorder_preserve_threshold),
+        )
+        high_opacity_high_precision_spill_all = build_high_precision_spill(
+            opacity_all,
+            input_texture_disorder_all,
+            noise_distribution_shift_all,
+            roi_all,
+            latent_hard_preserve_actual_all,
+            solid_opacity=float(args.disorder_high_precision_opacity),
+            preserve_threshold=float(args.disorder_preserve_threshold),
+        )
+        if rank == 0:
+            log_train_aligned_noise_stats(
+                opacity=opacity_all,
+                disorder=input_texture_disorder_all,
+                actual_noise=latent_noise_fraction_actual_all,
+                train_noise=training_expected_noise_all,
+                shift=noise_distribution_shift_all,
+                roi=roi_all,
+                solid_opacity=float(args.disorder_solid_opacity),
+                preserve_threshold=float(args.disorder_preserve_threshold),
+                suppressed_spill=suppressed_spill_all,
+                high_precision_spill=high_precision_spill_all,
+                high_opacity_high_precision_spill=high_opacity_high_precision_spill_all,
+                region_missing=input_region_missing_all,
+            )
 
     scene_dir.mkdir(parents=True, exist_ok=True)
 
@@ -762,9 +1659,47 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         "true_opacity": opacity_all,
         "true_opacity_bands": opacity_all,
         "edit_roi": roi_all,
+        "composite_roi": composite_roi_all,
         "input_edit_mask": input_edit_mask_all,
+        "input_repair_priority": input_repair_priority_all,
         "latent_condition": latent_condition_all,
+        "latent_edit_roi": latent_noise_fraction_actual_all,
+        "latent_condition_actual": (
+            1.0 - latent_noise_fraction_actual_all
+            if latent_noise_fraction_actual_all is not None
+            else None
+        ),
+        "latent_noise_fraction": latent_noise_fraction_actual_all,
+        "training_expected_noise": training_expected_noise_all,
+        "texture_disorder": input_texture_disorder_all,
+        "input_region_missing": input_region_missing_all,
+        "disorder_noise_extra": disorder_noise_extra_all,
+        "noise_distribution_shift": noise_distribution_shift_all,
+        "disorder_support_fraction": disorder_support_fraction_all,
+        "disorder_support_gate": disorder_support_gate_all,
+        "effective_disorder": effective_disorder_all,
+        "disorder_noise_before_gate": disorder_noise_before_gate_all,
+        "disorder_noise_after_gate": disorder_noise_after_gate_all,
+        "high_precision_spill": high_precision_spill_all,
+        "high_opacity_high_precision_spill": high_opacity_high_precision_spill_all,
+        "latent_editable_support": latent_editable_support_all,
+        "high_precision_fraction": high_precision_fraction_all,
+        "low_precision_fraction": low_precision_fraction_all,
+        "missing_fraction": missing_fraction_all,
+        "low_precision_purity": low_precision_purity_all,
+        "high_precision_dominance": high_precision_dominance_all,
+        "spill_cap_map": spill_cap_map_all,
+        "extra_noise_before_spill_gate": extra_noise_before_spill_gate_all,
+        "extra_noise_after_spill_gate": extra_noise_after_spill_gate_all,
+        "suppressed_spill": suppressed_spill_all,
+        "latent_cell_class": latent_cell_class_all,
+        "shared_latent_cell_spill": shared_latent_cell_spill_all,
+        "latent_hard_preserve_actual": latent_hard_preserve_actual_all,
         "hard_preserve": hard_preserve_all,
+        "region_missing": None if output_regions is None else output_regions.missing[0, valid_mask].float(),
+        "region_low": None if output_regions is None else output_regions.low[0, valid_mask].float(),
+        "region_high_core": None if output_regions is None else output_regions.high_core[0, valid_mask].float(),
+        "region_transition": None if output_regions is None else output_regions.transition[0, valid_mask].float(),
     }
     mask_dirs = {}
     for name in requested_mask_diagnostic_kinds(args):
@@ -773,6 +1708,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
         mask_dirs[name].mkdir(parents=True, exist_ok=True)
     if "true_opacity_bands" in mask_dirs:
         save_opacity_band_legend(mask_dirs["true_opacity_bands"] / "_legend.png")
+    if "latent_cell_class" in mask_dirs:
+        save_latent_cell_class_legend(mask_dirs["latent_cell_class"] / "_legend.png")
 
     target_h = item.get("target_h")
     target_w = item.get("target_w")
@@ -798,7 +1735,7 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
                     rendered_frame.unsqueeze(0), size=(th, tw), mode="bilinear", align_corners=False
                 ).squeeze(0)
 
-        roi_frame = roi_all[frame_idx] if roi_all is not None else None
+        roi_frame = composite_roi_all[frame_idx] if composite_roi_all is not None else None
         if roi_frame is not None and roi_frame.shape[-2:] != pred_frame.shape[-2:]:
             roi_frame = F.interpolate(
                 roi_frame[None, None], size=pred_frame.shape[-2:], mode="bilinear", align_corners=False
@@ -813,14 +1750,23 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
             for name, mask_dir in mask_dirs.items():
                 mask_frame = mask_outputs[name][frame_idx]
                 if target_h is not None and mask_frame.shape[-2:] != pred_frame.shape[-2:]:
-                    mask_frame = F.interpolate(
-                        mask_frame[None, None], size=pred_frame.shape[-2:], mode="bilinear", align_corners=False
-                    )[0, 0]
-                diagnostic_frame = (
-                    colorize_opacity_bands(mask_frame)
-                    if name == "true_opacity_bands"
-                    else mask_frame.unsqueeze(0).expand(3, -1, -1)
-                )
+                    if name == "latent_cell_class":
+                        mask_frame = F.interpolate(
+                            mask_frame[None, None], size=pred_frame.shape[-2:], mode="nearest"
+                        )[0, 0]
+                    else:
+                        mask_frame = F.interpolate(
+                            mask_frame[None, None],
+                            size=pred_frame.shape[-2:],
+                            mode="bilinear",
+                            align_corners=False,
+                        )[0, 0]
+                if name == "true_opacity_bands":
+                    diagnostic_frame = colorize_opacity_bands(mask_frame)
+                elif name == "latent_cell_class":
+                    diagnostic_frame = colorize_latent_cell_class(mask_frame)
+                else:
+                    diagnostic_frame = mask_frame.unsqueeze(0).expand(3, -1, -1)
                 save_image(diagnostic_frame, mask_dir / fname)
 
         if fname is not None:
@@ -903,7 +1849,8 @@ def process_item(pipe, item, args, output_dir, rank, device, vae_temporal_scale,
                 del diag_out
 
     del out, rgb_gt_out, rgb_rendered_out, rgb_gt, rgb_rendered, rgb_neighbors, rgb_neighbors_cpu, encoded_prompt
-    del opacity, input_edit_mask, edit_roi, latent_condition_mask, hard_preserve_mask
+    del opacity, input_edit_mask, input_repair_priority, input_texture_disorder, input_region_missing
+    del edit_roi, latent_condition_mask, hard_preserve_mask
     del camera_rays, w2cs, Ks, neighbor_w2cs, neighbor_Ks
 
 
@@ -1122,9 +2069,20 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--render_diagnostics", action="store_true")
     parser.add_argument(
         "--latent_preserve_mode",
-        choices=["opacity", "object_roi", "region_mask"],
+        choices=[
+            "opacity",
+            "object_roi",
+            "region_mask",
+            "repair_priority",
+            "local_refinement",
+            "texture_disorder_train_aligned",
+        ],
         default="opacity",
-        help="Use legacy opacity, an opacity-derived object ROI, or an explicit per-frame region mask.",
+        help=(
+            "Use legacy opacity, an opacity-derived object ROI, an explicit per-frame region mask, "
+            "a repair-priority score, a continuous 3D-projected local-refinement mask, or "
+            "train-aligned opacity noise plus a capped texture-disorder residual."
+        ),
     )
     parser.add_argument(
         "--latent_roi_alpha_threshold",
@@ -1143,6 +2101,173 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=4.0,
         help="Average-pool feather radius for the object ROI edge.",
+    )
+    parser.add_argument(
+        "--repair_priority_dir",
+        type=Path,
+        default=None,
+        help="Directory containing continuous per-frame repair priorities as 00000.npy or 00000.png.",
+    )
+    parser.add_argument(
+        "--repair_priority_strength",
+        type=float,
+        default=1.0,
+        help="Global scale applied after latent and output repair-priority remapping.",
+    )
+    parser.add_argument("--repair_priority_preserve_threshold", type=float, default=0.01)
+    parser.add_argument("--repair_priority_low_reference", type=float, default=0.35)
+    parser.add_argument("--repair_priority_missing_reference", type=float, default=0.85)
+    parser.add_argument("--repair_priority_latent_low_strength", type=float, default=0.65)
+    parser.add_argument("--repair_priority_latent_missing_strength", type=float, default=0.90)
+    parser.add_argument("--repair_priority_composite_low_strength", type=float, default=0.80)
+    parser.add_argument("--repair_priority_composite_missing_strength", type=float, default=1.0)
+    parser.add_argument(
+        "--texture_disorder_dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directory of continuous low-precision scores as 00000.npy. "
+            "Prefer region_low_precision/*.npy; do not use 8-bit PNG as the inference input."
+        ),
+    )
+    parser.add_argument(
+        "--region_missing_dir",
+        type=Path,
+        default=None,
+        help="Directory of explicit missing-region scores as 00000.npy.",
+    )
+    parser.add_argument(
+        "--disorder_extra_noise_scale",
+        type=float,
+        default=0.15,
+        help="Scale λ applied to coverage-gated effective disorder before the extra-noise cap.",
+    )
+    parser.add_argument(
+        "--disorder_extra_noise_cap",
+        type=float,
+        default=0.15,
+        help="Maximum extra latent noise added on top of the training opacity noise.",
+    )
+    parser.add_argument(
+        "--disorder_preserve_threshold",
+        type=float,
+        default=0.02,
+        help="Solid pixels at or below this low-precision score are hard-preserved.",
+    )
+    parser.add_argument(
+        "--disorder_solid_opacity",
+        type=float,
+        default=0.5,
+        help="Opacity at or above this value is treated as solid geometry for train-aligned preserve/stats.",
+    )
+    parser.add_argument(
+        "--disorder_support_threshold",
+        type=float,
+        default=0.10,
+        help="Pixel disorder above this threshold counts as low-precision support inside a VAE cell.",
+    )
+    parser.add_argument(
+        "--disorder_support_gate_start",
+        type=float,
+        default=0.10,
+        help="Low-precision coverage below this fraction adds no extra latent noise.",
+    )
+    parser.add_argument(
+        "--disorder_support_gate_full",
+        type=float,
+        default=0.35,
+        help="Low-precision coverage at or above this fraction fully enables extra latent noise.",
+    )
+    parser.add_argument(
+        "--disorder_gamma",
+        type=float,
+        default=1.5,
+        help="Exponent applied to the in-support mean disorder; V5-B/V6 use 1.5.",
+    )
+    parser.add_argument(
+        "--disorder_gate_hard_preserve",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Align latent hard-preserve with low-precision coverage so init noise and denoise share G_low.",
+    )
+    parser.add_argument(
+        "--disorder_spill_cap",
+        type=float,
+        default=0.03,
+        help="Extra-noise cap on high-precision-dominant mixed latent cells. Set to the extra-noise cap to disable.",
+    )
+    parser.add_argument(
+        "--disorder_soft_preserve",
+        type=float,
+        default=0.0,
+        help="Soft mix toward rendered latents on high-precision-dominant cells; 0 disables. V6-C uses 0.35.",
+    )
+    parser.add_argument(
+        "--disorder_high_precision_opacity",
+        type=float,
+        default=0.8,
+        help="Opacity at or above this value can count as high-precision for purity gating.",
+    )
+    parser.add_argument(
+        "--roi_zoom",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Crop the full-object ROI tightly and upsample it to the model input size (V7-A).",
+    )
+    parser.add_argument(
+        "--roi_zoom_context_scale",
+        type=float,
+        default=1.15,
+        help="Scale applied to the union tank bbox before cropping. 1.0 is a tight box.",
+    )
+    parser.add_argument(
+        "--roi_zoom_min_side",
+        type=int,
+        default=64,
+        help="Minimum square crop side in original pixels before upsampling.",
+    )
+    parser.add_argument(
+        "--disorder_high_core_erode",
+        type=int,
+        default=4,
+        help="Erode high-precision core by this many pixels before strict preserve.",
+    )
+    parser.add_argument(
+        "--disorder_transition_ring",
+        type=int,
+        default=8,
+        help="Width in pixels of the soft transition ring between exclusive regions.",
+    )
+
+    def parse_preserve_schedule(text: str) -> tuple[float, ...]:
+        text = str(text).strip()
+        if not text:
+            return ()
+        try:
+            values = tuple(float(part.strip()) for part in text.split(",") if part.strip() != "")
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("preserve schedule must be comma-separated floats") from exc
+        if any(value < 0.0 or value > 1.0 for value in values):
+            raise argparse.ArgumentTypeError("preserve schedule values must be in [0, 1]")
+        return values
+
+    parser.add_argument(
+        "--disorder_core_preserve_schedule",
+        type=parse_preserve_schedule,
+        default=(),
+        help="Per-step high-core refill strengths, e.g. 0,0,0.5,1 for V7-B. Empty disables.",
+    )
+    parser.add_argument(
+        "--disorder_ring_preserve_schedule",
+        type=parse_preserve_schedule,
+        default=(),
+        help="Per-step transition-ring blend strengths, e.g. 0,0.15,0.4,0.7 for V7-C. Empty disables.",
+    )
+    parser.add_argument(
+        "--inference_seed",
+        type=int,
+        default=0,
+        help="Explicit per-scene RNG seed for latent initialization. Required for A/B image comparisons.",
     )
     parser.add_argument(
         "--region_mask_dir",
@@ -1175,6 +2300,30 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
         help="Noise initialization strength inside the explicit edit mask.",
     )
     parser.add_argument(
+        "--local_refinement_mask_dir",
+        type=Path,
+        default=None,
+        help="Override directory containing continuous 3D-projected local edit masks.",
+    )
+    parser.add_argument(
+        "--local_refinement_edit_strength",
+        type=float,
+        default=0.15,
+        help="Maximum latent noise strength in the projected local edit core.",
+    )
+    parser.add_argument(
+        "--local_refinement_preserve_threshold",
+        type=float,
+        default=0.15,
+        help="Projected edit scores at or below this value are hard-preserved.",
+    )
+    parser.add_argument(
+        "--local_refinement_composite_strength",
+        type=float,
+        default=0.25,
+        help="Maximum final pred blend inside the local edit core; independent of latent noise strength.",
+    )
+    parser.add_argument(
         "--hard_preserve_background",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1183,7 +2332,12 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--composite_outside_roi",
         action="store_true",
-        help="Additionally save pred_composited with rendered pixels outside the ROI.",
+        help=(
+            "Additionally save pred_composited with rendered pixels outside the ROI. "
+            "In repair_priority and texture_disorder_train_aligned modes the continuous "
+            "priority is also used as the output blend weight, so priority-zero pixels "
+            "inside the ROI remain rendered."
+        ),
     )
     parser.add_argument(
         "--save_latent_mask_diagnostics",

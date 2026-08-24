@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -27,6 +28,9 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
         render_dir = root / "renders"
         opacity_dir = root / "opacity"
         edit_mask_dir = root / "edit_masks"
+        repair_priority_dir = root / "repair_priority"
+        texture_disorder_dir = root / "region_low_precision"
+        region_missing_dir = root / "region_missing"
 
         write_image(image_root / "images/frame_00000.png", (32, 16))
         write_image(image_root / "images/frame_00001.png", (32, 16))
@@ -35,6 +39,12 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
         # Region masks may be authored at a different resolution; loading must
         # align them to the prepared opacity without softening binary edges.
         write_image(edit_mask_dir / "00001.png", (32, 16), mode="L", color=255)
+        repair_priority_dir.mkdir(parents=True)
+        np.save(repair_priority_dir / "00001.npy", np.full((16, 32), 0.625, dtype=np.float32))
+        texture_disorder_dir.mkdir(parents=True)
+        np.save(texture_disorder_dir / "00001.npy", np.full((16, 32), 0.4, dtype=np.float32))
+        region_missing_dir.mkdir(parents=True)
+        np.save(region_missing_dir / "00001.npy", np.full((16, 32), 0.2, dtype=np.float32))
 
         transform_matrix = [
             [1.0, 0.0, 0.0, 0.0],
@@ -70,6 +80,7 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
                             "render_dir": "renders",
                             "opacity_dir": "opacity",
                             "edit_mask_dir": "edit_masks",
+                            "repair_priority_dir": "repair_priority",
                             "selected_indices_path": "selected_indices.json",
                             "prompt_path": "caption.h5",
                             "camera_scale": 1.0,
@@ -98,6 +109,11 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
                 neighbor_selection_mode=NeighborSelectionMode.CONSECUTIVE,
                 max_test_frames=1,
                 load_edit_masks=True,
+                load_repair_priority=True,
+                texture_disorder_dir=texture_disorder_dir,
+                load_texture_disorder=True,
+                region_missing_dir=region_missing_dir,
+                load_region_missing=True,
             )
             item = dataset[0]
 
@@ -106,6 +122,12 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
         self.assertEqual(tuple(item["camera_rays"].shape[-3:-1]), tuple(item["rgb_rendered"].shape[-2:]))
         self.assertEqual(tuple(item["edit_mask"].shape), (1, 32, 64))
         self.assertTrue(torch.all(item["edit_mask"] == 1))
+        self.assertEqual(tuple(item["repair_priority"].shape), (1, 32, 64))
+        self.assertTrue(torch.allclose(item["repair_priority"], torch.full((1, 32, 64), 0.625)))
+        self.assertEqual(tuple(item["texture_disorder"].shape), (1, 32, 64))
+        self.assertTrue(torch.allclose(item["texture_disorder"], torch.full((1, 32, 64), 0.4)))
+        self.assertEqual(tuple(item["region_missing"].shape), (1, 32, 64))
+        self.assertTrue(torch.allclose(item["region_missing"], torch.full((1, 32, 64), 0.2)))
 
         metadata = json.loads((root / "split.json").read_text())["test"]["scene"]
         legacy_scene = ReconstructedColmapEvalDataset._load_scene_metadata(
@@ -116,6 +138,9 @@ class ReconstructedColmapEvalDatasetTests(unittest.TestCase):
             load_edit_masks=False,
         )
         self.assertIsNone(legacy_scene.edit_mask_dir)
+        self.assertIsNone(legacy_scene.repair_priority_dir)
+        self.assertIsNone(legacy_scene.texture_disorder_dir)
+        self.assertIsNone(legacy_scene.region_missing_dir)
 
 
 if __name__ == "__main__":

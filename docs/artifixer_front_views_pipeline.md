@@ -202,7 +202,7 @@ STAGE=infer \
 
 `object_roi` 模式下，Transformer 仍接收真实 `rendered_opacity`；`latent_condition_mask` 只在物体 ROI 内允许按 opacity 进入噪声，ROI 外初始化为 rendered latent；`hard_preserve_background` 在每个去噪步把 ROI 外 latent 重新钳回 rendered latent。`COMPOSITE_OUTSIDE_ROI=1` 会额外生成 `pred_composited/`，将 ROI 外像素精确取回 `rendered`，而 `pred/` 保持原始模型输出。
 
-可调参数：`LATENT_ROI_ALPHA_THRESHOLD`（默认 0.01）、`LATENT_ROI_DILATE_PIXELS`（默认 16）、`LATENT_ROI_FEATHER_PIXELS`（默认 4）。开启 `SAVE_LATENT_MASK_DIAGNOSTICS=1` 后，场景目录下会保存 `mask_diagnostics/{true_opacity,edit_roi,latent_condition,hard_preserve}/`。建议每种 mask 配置使用不同 `SAVE_DIR`，避免复用旧输出。
+可调参数：`LATENT_ROI_ALPHA_THRESHOLD`（默认 0.01）、`LATENT_ROI_DILATE_PIXELS`（默认 16）、`LATENT_ROI_FEATHER_PIXELS`（默认 4）。开启 `SAVE_LATENT_MASK_DIAGNOSTICS=1` 后，场景目录下会保存 `mask_diagnostics/{true_opacity,edit_roi,latent_condition,latent_edit_roi,latent_condition_actual,latent_noise_fraction,latent_hard_preserve_actual,hard_preserve}/`。其中 `latent_*_actual` 是实际 VAE latent 网格上采样的诊断；显式局部 mask 使用时间 union 与空间 average 池化，避免窄 ROI 被 preserve-mask 的 max-pool 吞掉。建议每种 mask 配置使用不同 `SAVE_DIR`，避免复用旧输出。
 
 此外会生成 `mask_diagnostics/true_opacity_bands/`：`true_opacity` 保留原始灰度值，`true_opacity_bands` 用固定伪彩色区间增强 `0.90–1.00` 的高 opacity 分布，并在目录内保存 `_legend.png`。
 
@@ -225,13 +225,16 @@ edit_masks/
   scripts/generate_artifixer_region_masks.py \
   --prepared-scene worldact_exp/tank_shed/artifixer_prepared/tank_shed_front_views \
   --prompt "building" \
-  --sam3-confidence 0.01 \
+  --instance-strategy best_score \
+  --sam3-confidence 0.05 \
   --sam3-source-dir /path/to/official/sam3 \
   --sam3-checkpoint /path/to/sam3.1_multiplex.pt \
-  --install-split
+  --replace --install-split
 ```
 
 脚本输出 `edit_masks/*.png`、`edit_masks_overlays/*.png` 和 `edit_masks/manifest.json`。应先检查 overlay，避免把地面、植被或坦克纳入白色区域。
+
+> **`--instance-strategy` 的坑**：SAM3 对一个 prompt 常常返回上百个候选框，默认策略 `largest`（按 mask 像素面积选）在噪声很大的 3DGS 渲染上会优先选中一大片低置信度的地面/植被噪点，而不是真正的厂房——即使 SAM3 已经用高置信度正确检测到了厂房，也会被面积更大的噪声候选盖过。脚本默认改为 `best_score`（按 SAM3 置信度选），在 `tank_shed_front_views` 上已验证能稳定圈出厂房结构；`best_quality` 是另一个可选项，用置信度、紧凑度（避免选中稀疏的噪声碎片）和尺寸先验综合评分。`--sam3-confidence` 默认为 `0.05`——这个场景的渲染质量较差，真正的厂房检测置信度可能只有 0.3～0.7，而默认的 `0.45` 阈值会直接把这些帧的正确候选过滤掉、导致该帧无法生成 mask（若开了 `--allow-missing` 则会得到全黑的空 mask）。
 
 针对 `tank_shed_front_views` 的推理命令：
 
@@ -253,7 +256,7 @@ STAGE=infer \
 ./scripts/run_artifixer_front_views_pipeline.sh
 ```
 
-该模式仍把真实 `rendered_opacity` 传给 Transformer，但 latent 初始化使用 `1 - edit_strength × edit_roi`：默认在白色区域完全进入噪声生成，mask 外从初始化到每个去噪步骤都保持 rendered latent。诊断目录会额外包含 `input_edit_mask/`；`pred_composited/` 会在最终像素空间再次精确回填 mask 外 rendered 图像。
+该模式仍把真实 `rendered_opacity` 传给 Transformer，但 latent 初始化使用 `1 - edit_strength × edit_roi`：默认在白色区域完全进入噪声生成，mask 外从初始化到每个去噪步骤都保持 rendered latent。像素 mask 到 latent 使用时间 union 与空间 average 池化，并将 condition 与 hard-preserve 支持统一，避免显式局部 ROI 在 VAE 下采样时消失。诊断目录会额外包含 `input_edit_mask/` 和实际 latent 网格诊断；`pred_composited/` 会在最终像素空间再次精确回填 mask 外 rendered 图像。
 
 ### ⑥ 本地精细化 3DGS（ArtiFixer3D 蒸馏）
 

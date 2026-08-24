@@ -27,7 +27,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.spatial.transform import Rotation as R
-from threedgrut.datasets.camera_models import OpenCVPinholeCameraModelParameters, ShutterType, pixels_to_image_points
+from threedgrut.datasets.camera_models import pixels_to_image_points
 
 from model_training.constants import MAX_SEQUENCE_LENGTH
 from model_training.data.scene_utils import downsampled_image_path, scene_zip_member
@@ -489,6 +489,100 @@ def _intrinsics_to_K(intrinsics: torch.Tensor) -> torch.Tensor:
     return K
 
 
+def _opencv_pinhole_camera_rays(
+    image_points: torch.Tensor,
+    *,
+    principal_point: torch.Tensor,
+    focal_length: torch.Tensor,
+    radial_coeffs: torch.Tensor,
+    tangential_coeffs: torch.Tensor,
+    thin_prism_coeffs: torch.Tensor,
+    stop_mean_squared_error: float = 1e-12,
+    max_iterations: int = 10,
+) -> torch.Tensor:
+    """Unproject OpenCV image points without requiring an in-frame principal point.
+
+    A crop can legitimately move the original optical axis outside the cropped
+    image, which produces a negative or greater-than-resolution principal
+    point. 3DGRUT's parameter dataclass rejects those off-axis intrinsics even
+    though its actual pinhole unprojection supports them. Keep the same
+    iterative OpenCV distortion inversion here while validating only the
+    constraints required by the projection equations.
+    """
+    if image_points.ndim != 2 or image_points.shape[1] != 2:
+        raise ValueError(f"image_points must have shape (N, 2), got {tuple(image_points.shape)}")
+    for name, value, shape in (
+        ("principal_point", principal_point, (2,)),
+        ("focal_length", focal_length, (2,)),
+        ("radial_coeffs", radial_coeffs, (6,)),
+        ("tangential_coeffs", tangential_coeffs, (2,)),
+        ("thin_prism_coeffs", thin_prism_coeffs, (4,)),
+    ):
+        if value.shape != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {tuple(value.shape)}")
+        if not torch.isfinite(value).all():
+            raise ValueError(f"{name} must contain only finite values")
+    if not torch.all(focal_length > 0):
+        raise ValueError("focal_length must be positive")
+
+    image_points = image_points.to(dtype=torch.float32)
+    principal_point = principal_point.to(device=image_points.device, dtype=image_points.dtype)
+    focal_length = focal_length.to(device=image_points.device, dtype=image_points.dtype)
+    radial_coeffs = radial_coeffs.to(device=image_points.device, dtype=image_points.dtype)
+    tangential_coeffs = tangential_coeffs.to(device=image_points.device, dtype=image_points.dtype)
+    thin_prism_coeffs = thin_prism_coeffs.to(device=image_points.device, dtype=image_points.dtype)
+
+    camera_rays_0 = (image_points - principal_point) / focal_length
+    camera_rays = camera_rays_0
+    for _ in range(max_iterations):
+        xy_squared = torch.square(camera_rays)
+        radius_squared = torch.sum(xy_squared, dim=1)
+        xy_product = camera_rays[:, 0] * camera_rays[:, 1]
+        a1 = 2.0 * xy_product
+        a2 = radius_squared + 2.0 * xy_squared[:, 0]
+        a3 = radius_squared + 2.0 * xy_squared[:, 1]
+        inverse_distortion = (
+            1.0
+            + radius_squared
+            * (
+                radial_coeffs[0]
+                + radius_squared * (radial_coeffs[1] + radius_squared * radial_coeffs[2])
+            )
+        ) / (
+            1.0
+            + radius_squared
+            * (
+                radial_coeffs[3]
+                + radius_squared * (radial_coeffs[4] + radius_squared * radial_coeffs[5])
+            )
+        )
+        delta_x = (
+            tangential_coeffs[0] * a1
+            + tangential_coeffs[1] * a2
+            + radius_squared
+            * (thin_prism_coeffs[0] + radius_squared * thin_prism_coeffs[1])
+        )
+        delta_y = (
+            tangential_coeffs[0] * a3
+            + tangential_coeffs[1] * a1
+            + radius_squared
+            * (thin_prism_coeffs[2] + radius_squared * thin_prism_coeffs[3])
+        )
+        next_camera_rays = (
+            camera_rays_0 - torch.stack((delta_x, delta_y), dim=1)
+        ) / inverse_distortion[:, None]
+        residual = camera_rays - next_camera_rays
+        camera_rays = next_camera_rays
+        if torch.mean(torch.square(residual)).item() <= stop_mean_squared_error:
+            break
+
+    camera_rays_3d = torch.cat(
+        (camera_rays, torch.ones_like(camera_rays[:, :1])),
+        dim=1,
+    )
+    return camera_rays_3d / torch.linalg.norm(camera_rays_3d, dim=1, keepdim=True)
+
+
 def _camera_rays_for_intrinsics(
     intrinsics: torch.Tensor,
     averaged_c2ws_ref: torch.Tensor,
@@ -502,16 +596,22 @@ def _camera_rays_for_intrinsics(
 
     rays_d_cam = []
     for fx_norm, fy_norm, cx_norm, cy_norm, k1, k2, p1, p2 in intrinsics.detach().cpu().tolist():
-        params = OpenCVPinholeCameraModelParameters(
-            resolution=np.array([image_width, image_height]).astype(np.int64),
-            shutter_type=ShutterType.GLOBAL,
-            principal_point=np.array([cx_norm * image_width, cy_norm * image_height]).astype(np.float32),
-            focal_length=np.array([fx_norm * image_width, fy_norm * image_height]).astype(np.float32),
-            radial_coeffs=np.array([k1, k2, 0, 0, 0, 0]).astype(np.float32),
-            tangential_coeffs=np.array([p1, p2]).astype(np.float32),
-            thin_prism_coeffs=np.zeros((4,), dtype=np.float32),
+        rays_d_cam.append(
+            _opencv_pinhole_camera_rays(
+                image_points,
+                principal_point=torch.tensor(
+                    [cx_norm * image_width, cy_norm * image_height],
+                    dtype=torch.float32,
+                ),
+                focal_length=torch.tensor(
+                    [fx_norm * image_width, fy_norm * image_height],
+                    dtype=torch.float32,
+                ),
+                radial_coeffs=torch.tensor([k1, k2, 0, 0, 0, 0], dtype=torch.float32),
+                tangential_coeffs=torch.tensor([p1, p2], dtype=torch.float32),
+                thin_prism_coeffs=torch.zeros(4, dtype=torch.float32),
+            )
         )
-        rays_d_cam.append(torch.as_tensor(params._image_points_to_camera_rays_impl(image_points), dtype=torch.float32))
     rays_d_cam = torch.stack(rays_d_cam)
     rays_d_cam = rays_d_cam.to(device=averaged_c2ws_ref.device, dtype=averaged_c2ws_ref.dtype)
     rays_d_ref = torch.bmm(rays_d_cam, averaged_c2ws_ref[:, :3, :3].transpose(1, 2))
